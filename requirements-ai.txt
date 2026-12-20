@@ -1,0 +1,3 @@
+# Install after requirements.txt for local YOLO person detection on Oracle ARM 12GB
+-r requirements.txt
+ultralytics>=8.3

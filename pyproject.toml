@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-cam"
+version = "0.1.0"
+description = "AI surveillance, 24/7 & scheduled recording, and Telegram suspect alerts for CP Plus ezyKam+ cameras"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+dependencies = [
+    "aiohttp>=3.10,<4",
+    "aiomqtt>=2,<3",
+    "aiortc>=1.6,<2",
+    "av>=12",
+    "numpy>=1.26",
+    "opencv-python-headless>=4.9",
+    "Pillow>=10",
+    "python-dotenv>=1.0,<2",
+]
+
+[project.optional-dependencies]
+yolo = [
+    "ultralytics>=8.3",
+]
+onnx = [
+    "onnxruntime>=1.18",
+]
+onvif = [
+    "onvif-zeep>=0.2.12",
+]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+ai-cam = "ai_cam.main:cli"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

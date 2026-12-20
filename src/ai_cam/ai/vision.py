@@ -1,0 +1,133 @@
+"""Optional Stage-2 Vision LLM verification using Gemini REST API."""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+from dataclasses import dataclass
+
+import aiohttp
+
+_LOGGER = logging.getLogger(__name__)
+
+_PROMPT = (
+    "You are a village home CCTV security assistant reviewing a camera snapshot. "
+    "Determine whether a real human person is visible (ignore shadows, insects, "
+    "dogs/cows/birds, or tree movement). If a human is visible, describe who/where "
+    "they are and whether the activity looks suspicious (e.g. lurking near gate/door "
+    "at odd hours, climbing, carrying tools/bags) or normal. "
+    "Reply strictly with JSON: "
+    '{"person_visible": true/false, "suspicious": true/false, "summary": "concise 1-2 sentence description"}'
+)
+
+
+@dataclass(frozen=True, slots=True)
+class VisionVerdict:
+    person_visible: bool
+    suspicious: bool
+    summary: str
+    raw_error: str = ""
+
+
+class GeminiVisionVerifier:
+    """Async REST client for Gemini Vision verification."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = "gemini-2.5-flash",
+        session: aiohttp.ClientSession | None = None,
+        timeout_seconds: float = 12.0,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self._session = session
+        self._owns_session = session is None
+        self.timeout_seconds = timeout_seconds
+
+    async def close(self) -> None:
+        if self._owns_session and self._session is not None and not self._session.closed:
+            await self._session.close()
+
+    def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+            self._session = aiohttp.ClientSession(timeout=timeout)
+            self._owns_session = True
+        return self._session
+
+    async def analyze(self, image_jpeg: bytes) -> VisionVerdict:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model}:generateContent?key={self.api_key}"
+        )
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": _PROMPT},
+                        {
+                            "inline_data": {
+                                "mime_type": "image/jpeg",
+                                "data": base64.b64encode(image_jpeg).decode("ascii"),
+                            }
+                        },
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 200,
+                "responseMimeType": "application/json",
+            },
+        }
+        session = self._get_session()
+        try:
+            async with session.post(url, json=payload) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    _LOGGER.warning("Gemini API returned HTTP %s: %s", resp.status, body[:200])
+                    return VisionVerdict(
+                        person_visible=True,
+                        suspicious=True,
+                        summary="AI description unavailable (API error).",
+                        raw_error=f"HTTP {resp.status}",
+                    )
+                data = await resp.json()
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Gemini Vision call failed: %s", exc)
+            return VisionVerdict(
+                person_visible=True,
+                suspicious=True,
+                summary="AI description unavailable (network timeout).",
+                raw_error=type(exc).__name__,
+            )
+
+        return _parse_gemini_response(data)
+
+
+def _parse_gemini_response(data: dict) -> VisionVerdict:
+    try:
+        candidates = data.get("candidates") or []
+        parts = candidates[0]["content"]["parts"]
+        text = "".join(str(p.get("text") or "") for p in parts).strip()
+        if text.startswith("```"):
+            text = text.strip("`")
+            if text.startswith("json"):
+                text = text[4:].strip()
+        parsed = json.loads(text)
+        return VisionVerdict(
+            person_visible=bool(parsed.get("person_visible", True)),
+            suspicious=bool(parsed.get("suspicious", True)),
+            summary=str(parsed.get("summary") or "Person detected.").strip(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("Could not parse Gemini JSON (%s); treating as suspicious", exc)
+        return VisionVerdict(
+            person_visible=True,
+            suspicious=True,
+            summary="Person detected by local AI.",
+            raw_error=type(exc).__name__,
+        )

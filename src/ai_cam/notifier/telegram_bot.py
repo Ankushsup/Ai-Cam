@@ -1,0 +1,243 @@
+"""Async Telegram Bot API client for fast suspect alerts and remote control."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+
+_LOGGER = logging.getLogger(__name__)
+
+CommandHandler = Callable[[str, str], Awaitable[str | None]]
+
+
+class TelegramNotifier:
+    """Lightweight async Telegram Bot API wrapper with command polling."""
+
+    def __init__(
+        self,
+        *,
+        bot_token: str,
+        default_chat_id: str,
+        allowed_chat_ids: set[str] | None = None,
+        session: aiohttp.ClientSession | None = None,
+        on_paired: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        self.bot_token = bot_token.strip()
+        self.default_chat_id = default_chat_id.strip()
+        self.allowed_chat_ids = set(allowed_chat_ids or set())
+        if self.default_chat_id:
+            self.allowed_chat_ids.add(self.default_chat_id)
+
+        self._session = session
+        self._owns_session = session is None
+        self.on_paired = on_paired
+        self._base_url = f"https://api.telegram.org/bot{self.bot_token}"
+        self._handlers: dict[str, CommandHandler] = {}
+        self._poll_task: asyncio.Task[None] | None = None
+        self._stop = asyncio.Event()
+        self._offset: int = 0
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.bot_token and self.default_chat_id)
+
+    def register_command(self, command: str, handler: CommandHandler) -> None:
+        cmd = command.lstrip("/").lower()
+        self._handlers[cmd] = handler
+
+    def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=45.0, connect=10.0)
+            self._session = aiohttp.ClientSession(timeout=timeout)
+            self._owns_session = True
+        return self._session
+
+    async def close(self) -> None:
+        await self.stop_polling()
+        if self._owns_session and self._session is not None and not self._session.closed:
+            await self._session.close()
+
+    async def send_message(self, text: str, *, chat_id: str | None = None) -> bool:
+        target = chat_id or self.default_chat_id
+        if not self.bot_token or not target:
+            return False
+        payload = {
+            "chat_id": target,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        return await self._post_json("sendMessage", payload)
+
+    async def send_photo(
+        self,
+        photo_bytes: bytes,
+        *,
+        caption: str = "",
+        filename: str = "snapshot.jpg",
+        chat_id: str | None = None,
+    ) -> bool:
+        target = chat_id or self.default_chat_id
+        if not self.bot_token or not target:
+            return False
+        form = aiohttp.FormData()
+        form.add_field("chat_id", target)
+        if caption:
+            form.add_field("caption", caption[:1024])
+            form.add_field("parse_mode", "HTML")
+        form.add_field("photo", photo_bytes, filename=filename, content_type="image/jpeg")
+        return await self._post_form("sendPhoto", form)
+
+    async def send_video(
+        self,
+        video_path: Path,
+        *,
+        caption: str = "",
+        chat_id: str | None = None,
+    ) -> bool:
+        target = chat_id or self.default_chat_id
+        if not self.bot_token or not target or not video_path.exists():
+            return False
+        data = video_path.read_bytes()
+        form = aiohttp.FormData()
+        form.add_field("chat_id", target)
+        form.add_field("supports_streaming", "true")
+        if caption:
+            form.add_field("caption", caption[:1024])
+            form.add_field("parse_mode", "HTML")
+        form.add_field(
+            "video",
+            data,
+            filename=video_path.name,
+            content_type="video/mp4",
+        )
+        return await self._post_form("sendVideo", form)
+
+    async def _post_json(self, method: str, payload: dict[str, Any]) -> bool:
+        session = self._get_session()
+        try:
+            async with session.post(f"{self._base_url}/{method}", json=payload) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    _LOGGER.warning("Telegram %s HTTP %s: %s", method, resp.status, body[:200])
+                    return False
+                data = await resp.json()
+                return bool(data.get("ok"))
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Telegram %s failed: %s", method, exc)
+            return False
+
+    async def _post_form(self, method: str, form: aiohttp.FormData) -> bool:
+        session = self._get_session()
+        try:
+            async with session.post(f"{self._base_url}/{method}", data=form) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    _LOGGER.warning("Telegram %s HTTP %s: %s", method, resp.status, body[:200])
+                    return False
+                data = await resp.json()
+                return bool(data.get("ok"))
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Telegram %s failed: %s", method, exc)
+            return False
+
+    async def start_polling(self) -> None:
+        if not self.bot_token:
+            return
+        if self._poll_task is not None and not self._poll_task.done():
+            return
+        self._stop.clear()
+        self._poll_task = asyncio.create_task(self._poll_loop(), name="telegram-poll")
+
+    async def stop_polling(self) -> None:
+        self._stop.set()
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            try:
+                await self._poll_task
+            except asyncio.CancelledError:
+                pass
+            self._poll_task = None
+
+    async def _poll_loop(self) -> None:
+        session = self._get_session()
+        while not self._stop.is_set():
+            try:
+                params = {"timeout": 25, "offset": self._offset, "allowed_updates": '["message"]'}
+                async with session.get(
+                    f"{self._base_url}/getUpdates", params=params
+                ) as resp:
+                    if resp.status != 200:
+                        await asyncio.sleep(5)
+                        continue
+                    data = await resp.json()
+                if not data.get("ok"):
+                    await asyncio.sleep(5)
+                    continue
+                for update in data.get("result") or []:
+                    update_id = int(update.get("update_id", 0))
+                    self._offset = max(self._offset, update_id + 1)
+                    await self._handle_update(update)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Telegram poll error: %s", exc)
+                await asyncio.sleep(5)
+
+    async def _handle_update(self, update: dict[str, Any]) -> None:
+        msg = update.get("message")
+        if not isinstance(msg, dict):
+            return
+        chat = msg.get("chat") or {}
+        chat_id = str(chat.get("id") or "")
+        text = str(msg.get("text") or "").strip()
+        if not chat_id or not text:
+            return
+
+        if not self.allowed_chat_ids and not self.default_chat_id and self.on_paired is not None:
+            self.default_chat_id = chat_id
+            self.allowed_chat_ids.add(chat_id)
+            await self.on_paired(chat_id)
+            if not text.startswith("/") or text.split(" ", 1)[0].split("@", 1)[0].lower() in {"/start", "/id"}:
+                handler = self._handlers.get("help")
+                if handler is not None:
+                    reply = await handler(chat_id, "")
+                    if reply:
+                        await self.send_message(reply, chat_id=chat_id)
+                return
+
+        if not text.startswith("/"):
+            return
+
+        # Allow /id when no chat ID is configured yet and auto-pair is disabled.
+        cmd_token, _, arg = text[1:].partition(" ")
+        cmd = cmd_token.split("@", 1)[0].lower()
+
+        if cmd == "id" and not self.allowed_chat_ids:
+            await self.send_message(f"Your Telegram Chat ID: <code>{chat_id}</code>", chat_id=chat_id)
+            return
+
+        if self.allowed_chat_ids and chat_id not in self.allowed_chat_ids:
+            _LOGGER.warning("Ignored Telegram command /%s from unauthorized chat %s", cmd, chat_id)
+            return
+
+        handler = self._handlers.get(cmd)
+        if handler is None:
+            await self.send_message(
+                "Unknown command. Try /status, /snap, /clip, /arm, /disarm, /record, or /login.",
+                chat_id=chat_id,
+            )
+            return
+
+        try:
+            reply = await handler(chat_id, arg.strip())
+            if reply:
+                await self.send_message(reply, chat_id=chat_id)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.exception("Command /%s failed", cmd)
+            await self.send_message(f"Command /{cmd} failed: {exc}", chat_id=chat_id)

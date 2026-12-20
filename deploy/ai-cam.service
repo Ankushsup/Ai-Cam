@@ -1,0 +1,17 @@
+[Unit]
+Description=Ai-Cam Surveillance & Telegram Suspect Alert Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Nice=10
+WorkingDirectory=/opt/ai-cam
+ExecStart=/opt/ai-cam/.venv/bin/python -m ai_cam --env /opt/ai-cam/.env
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
