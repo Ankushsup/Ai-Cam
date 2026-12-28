@@ -21,6 +21,47 @@ from .vision import GeminiVisionVerifier, VisionVerdict
 _LOGGER = logging.getLogger(__name__)
 
 
+def _boxes_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    return ax1 < bx2 and ax2 > bx1 and ay1 < by2 and ay2 > by1
+
+
+def _bbox_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1 = max(ax1, bx1)
+    iy1 = max(ay1, by1)
+    ix2 = min(ax2, bx2)
+    iy2 = min(ay2, by2)
+    iw = max(0, ix2 - ix1)
+    ih = max(0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+    area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+@dataclass(slots=True)
+class _StaticAnchor:
+    view_key: str
+    label: str
+    bbox: tuple[int, int, int, int]
+    confidence: float
+    last_seen_at: float
+
+
+@dataclass(slots=True)
+class _IgnoredZone:
+    view_key: str
+    label: str
+    bbox: tuple[int, int, int, int]
+    expires_at: float
+
+
 @dataclass(slots=True)
 class SuspectAlert:
     camera_id: str
@@ -55,6 +96,10 @@ class SurveillancePipeline:
         confirm_frames: int = 2,
         confirm_window_seconds: float = 5.0,
         cooldown_seconds: float = 60.0,
+        static_confidence: float = 0.0,
+        stationary_suppress_seconds: float = 25.0,
+        gemini_reject_suppress_seconds: float = 120.0,
+        get_view_key: Callable[[], str] | None = None,
         vision_verifier: GeminiVisionVerifier | None = None,
         vision_gate_alerts: bool = False,
         on_alert: AlertCallback | None = None,
@@ -71,6 +116,10 @@ class SurveillancePipeline:
         self.confirm_frames = max(1, confirm_frames)
         self.confirm_window_seconds = confirm_window_seconds
         self.cooldown_seconds = cooldown_seconds
+        self.static_confidence = max(0.0, static_confidence)
+        self.stationary_suppress_seconds = max(0.0, stationary_suppress_seconds)
+        self.gemini_reject_suppress_seconds = max(0.0, gemini_reject_suppress_seconds)
+        self.get_view_key = get_view_key
         self.vision_verifier = vision_verifier
         self.vision_gate_alerts = vision_gate_alerts
         self.on_alert = on_alert
@@ -80,6 +129,9 @@ class SurveillancePipeline:
         self._last_alert_at: float = 0.0
         self._suppressed_until: float = 0.0
         self._hits: deque[float] = deque()
+        self._static_anchors: list[_StaticAnchor] = []
+        self._ignored_zones: list[_IgnoredZone] = []
+        self._last_alert_context: tuple[str, list[Detection]] | None = None
         self._infer_lock = asyncio.Lock()
         self.total_ai_runs: int = 0
         self.total_alerts: int = 0
@@ -103,7 +155,98 @@ class SurveillancePipeline:
         current_mono = time.monotonic() if now_monotonic is None else now_monotonic
         return current_mono < self._suppressed_until
 
-    async def process_frame(self, frame_bgr: np.ndarray, *, now_monotonic: float | None = None) -> SuspectAlert | None:
+    def _current_view_key(self) -> str:
+        return self.get_view_key() if self.get_view_key is not None else ""
+
+    def ignore_last_alert(
+        self, *, ttl_seconds: float = 21600.0, now_monotonic: float | None = None
+    ) -> int:
+        """Suppress detections matching the most recent alert's boxes for *ttl_seconds*."""
+        if self._last_alert_context is None:
+            return 0
+        now = time.monotonic() if now_monotonic is None else now_monotonic
+        view_key, dets = self._last_alert_context
+        expires_at = now + max(60.0, ttl_seconds)
+        added = 0
+        for det in dets:
+            self._ignored_zones.append(
+                _IgnoredZone(view_key=view_key, label=det.label, bbox=det.bbox, expires_at=expires_at)
+            )
+            added += 1
+        self._hits.clear()
+        return added
+
+    def clear_ignored_zones(self) -> int:
+        """Clear muted false-alarm regions and stationary suppression anchors."""
+        count = len(self._ignored_zones)
+        self._ignored_zones.clear()
+        self._static_anchors.clear()
+        return count
+
+    def _filter_detections(
+        self,
+        detections: list[Detection],
+        motion_boxes: list[tuple[int, int, int, int]],
+        now: float,
+        view_key: str,
+    ) -> list[Detection]:
+        self._ignored_zones = [z for z in self._ignored_zones if z.expires_at > now]
+        if self.stationary_suppress_seconds > 0:
+            self._static_anchors = [
+                a
+                for a in self._static_anchors
+                if now - a.last_seen_at <= self.stationary_suppress_seconds
+            ]
+        else:
+            self._static_anchors.clear()
+
+        is_motion_backend = getattr(self.detector, "name", "") == "motion"
+        confirming_in_progress = bool(self._hits)
+        fresh: list[Detection] = []
+        for det in detections:
+            if any(
+                z.view_key == view_key
+                and z.label == det.label
+                and _bbox_iou(z.bbox, det.bbox) >= 0.45
+                for z in self._ignored_zones
+            ):
+                continue
+
+            has_overlap = any(_boxes_overlap(det.bbox, mbox) for mbox in motion_boxes)
+            if (
+                not is_motion_backend
+                and self.static_confidence > 0
+                and not confirming_in_progress
+                and not has_overlap
+                and det.confidence < self.static_confidence
+            ):
+                continue
+
+            matched_anchor = next(
+                (
+                    a
+                    for a in self._static_anchors
+                    if a.view_key == view_key
+                    and a.label == det.label
+                    and _bbox_iou(a.bbox, det.bbox) >= 0.55
+                ),
+                None,
+            )
+            if matched_anchor is not None:
+                strong_person_override = (
+                    has_overlap
+                    and det.confidence >= max(0.82, matched_anchor.confidence + 0.15)
+                )
+                if not strong_person_override:
+                    matched_anchor.last_seen_at = now
+                    continue
+
+            fresh.append(det)
+        return fresh
+
+    async def process_frame(
+        self, frame_bgr: np.ndarray, *, now_monotonic: float | None = None
+    ) -> SuspectAlert | None:
         """Inspect a BGR frame if armed and interval allows. Returns SuspectAlert if triggered."""
         now_dt = datetime.now(self.timezone)
         if not self.is_armed(now_dt):
@@ -119,6 +262,8 @@ class SurveillancePipeline:
 
         async with self._infer_lock:
             self._last_check_at = now
+            while self._hits and (now - self._hits[0] > self.confirm_window_seconds):
+                self._hits.popleft()
             motion = await asyncio.to_thread(self.motion_detector.update, frame_bgr)
 
             if getattr(self.detector, "name", "") == "motion":
@@ -147,7 +292,9 @@ class SurveillancePipeline:
             if self._is_aborted(now_monotonic):
                 return None
 
-            if not detections:
+            view_key = self._current_view_key()
+            fresh_detections = self._filter_detections(detections, motion.boxes, now, view_key)
+            if not fresh_detections:
                 return None
 
             self._hits.append(now)
@@ -163,7 +310,7 @@ class SurveillancePipeline:
             header = f"{self.camera_name} | {now_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}"
             raw_jpeg = await asyncio.to_thread(encode_jpeg, frame_bgr)
             annotated_jpeg = await asyncio.to_thread(
-                annotate_detections, frame_bgr, detections, header_text=header
+                annotate_detections, frame_bgr, fresh_detections, header_text=header
             )
 
             verdict: VisionVerdict | None = None
@@ -171,24 +318,47 @@ class SurveillancePipeline:
                 verdict = await self.vision_verifier.analyze(raw_jpeg)
                 if self._is_aborted(now_monotonic):
                     return None
-                if not verdict.person_visible or not verdict.suspicious:
+                if not verdict.person_visible:
                     _LOGGER.info(
-                        "Gemini gated alert on %s: %s",
+                        "Gemini gated non-human detection on %s: %s",
                         self.camera_name,
                         verdict.summary,
                     )
+                    if self.gemini_reject_suppress_seconds > 0:
+                        expires_at = now + self.gemini_reject_suppress_seconds
+                        for det in fresh_detections:
+                            self._ignored_zones.append(
+                                _IgnoredZone(
+                                    view_key=view_key,
+                                    label=det.label,
+                                    bbox=det.bbox,
+                                    expires_at=expires_at,
+                                )
+                            )
                     self._hits.clear()
                     return None
 
             self._last_alert_at = now
             self._hits.clear()
             self.total_alerts += 1
+            self._last_alert_context = (view_key, list(fresh_detections))
+            if self.stationary_suppress_seconds > 0:
+                for det in fresh_detections:
+                    self._static_anchors.append(
+                        _StaticAnchor(
+                            view_key=view_key,
+                            label=det.label,
+                            bbox=det.bbox,
+                            confidence=det.confidence,
+                            last_seen_at=now,
+                        )
+                    )
 
             alert = SuspectAlert(
                 camera_id=self.camera_id,
                 camera_name=self.camera_name,
                 timestamp=now_dt,
-                detections=detections,
+                detections=fresh_detections,
                 annotated_jpeg=annotated_jpeg,
                 raw_jpeg=raw_jpeg,
                 motion_ratio=motion.motion_ratio,

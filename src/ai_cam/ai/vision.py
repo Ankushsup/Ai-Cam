@@ -12,11 +12,15 @@ import aiohttp
 _LOGGER = logging.getLogger(__name__)
 
 _PROMPT = (
-    "You are a village home CCTV security assistant reviewing a camera snapshot. "
-    "Determine whether a real human person is visible (ignore shadows, insects, "
-    "dogs/cows/birds, or tree movement). If a human is visible, describe who/where "
-    "they are and whether the activity looks suspicious (e.g. lurking near gate/door "
-    "at odd hours, climbing, carrying tools/bags) or normal. "
+    "You are a home CCTV security assistant reviewing a camera snapshot. "
+    "Your #1 priority is never missing a real human being (even in dark IR, "
+    "blurry, distant, crouching, or partially hidden views). "
+    "Set person_visible=true if ANY real human is visible or if uncertain. "
+    "Only set person_visible=false when clearly non-human (such as hanging "
+    "clothes/laundry on a line, rack, or chair, furniture, animals, shadows, "
+    "insects, or tree movement). "
+    "Also set suspicious=true for risky activity (lurking near gate/door, "
+    "odd hours, climbing, carrying tools/bags) or false for routine daytime activity. "
     "Reply strictly with JSON: "
     '{"person_visible": true/false, "suspicious": true/false, "summary": "concise 1-2 sentence description"}'
 )
@@ -80,7 +84,7 @@ class GeminiVisionVerifier:
             ],
             "generationConfig": {
                 "temperature": 0.1,
-                "maxOutputTokens": 200,
+                "maxOutputTokens": 1024,
                 "responseMimeType": "application/json",
             },
         }
@@ -109,19 +113,33 @@ class GeminiVisionVerifier:
         return _parse_gemini_response(data)
 
 
+def _coerce_bool(value: object, *, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in {"true", "1", "yes"}:
+            return True
+        if norm in {"false", "0", "no"}:
+            return False
+    return default if value is None else bool(value)
+
+
 def _parse_gemini_response(data: dict) -> VisionVerdict:
     try:
         candidates = data.get("candidates") or []
         parts = candidates[0]["content"]["parts"]
-        text = "".join(str(p.get("text") or "") for p in parts).strip()
+        text = "".join(
+            str(p.get("text") or "") for p in parts if not p.get("thought")
+        ).strip()
         if text.startswith("```"):
             text = text.strip("`")
             if text.startswith("json"):
                 text = text[4:].strip()
         parsed = json.loads(text)
         return VisionVerdict(
-            person_visible=bool(parsed.get("person_visible", True)),
-            suspicious=bool(parsed.get("suspicious", True)),
+            person_visible=_coerce_bool(parsed.get("person_visible"), default=True),
+            suspicious=_coerce_bool(parsed.get("suspicious"), default=True),
             summary=str(parsed.get("summary") or "Person detected.").strip(),
         )
     except Exception as exc:  # noqa: BLE001

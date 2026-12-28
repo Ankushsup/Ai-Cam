@@ -100,6 +100,7 @@ sudo journalctl -u ai-cam -f
 * `/move left|right|up|down` — Rotate camera remotely and send a snapshot
 * `/patrol on|off` — Enable or pause 24/7 auto-rotate patrol
 * `/arm` / `/disarm` — Enable or pause AI suspect alerts
+* `/ignore` (`hours` | `clear`) — Mute a false-alarm spot (e.g., hanging clothes) for N hours or clear mutes
 * `/record 24x7` | `schedule` | `event` | `off` — Switch recording mode remotely
 * `/login` — Send a fresh QR code to connect or renew the 3-day `ezyKam+` session
 

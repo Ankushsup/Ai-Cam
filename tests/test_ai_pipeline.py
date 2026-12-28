@@ -265,3 +265,281 @@ async def test_motion_detector_thread_safe_under_concurrent_calls(
         *(asyncio.to_thread(detector.detect, person_frame) for _ in range(8))
     )
     assert len(results) == 8
+
+
+async def test_pipeline_suppresses_repeated_alarms_on_stationary_clothes(
+    blank_frame: np.ndarray, person_frame: np.ndarray
+) -> None:
+    alerts: list[SuspectAlert] = []
+
+    async def on_alert(alert: SuspectAlert) -> None:
+        alerts.append(alert)
+
+    class _ClothesAndVisitorDetector:
+        name = "yolo"
+
+        def __init__(self) -> None:
+            self.dets = [Detection("person", 0.72, (100, 100, 180, 260))]
+
+        def detect(self, _frame: np.ndarray) -> list[Detection]:
+            return list(self.dets)
+
+    det = _ClothesAndVisitorDetector()
+    md = MotionDetector(sensitivity=20.0, min_area_ratio=0.01)
+    md.update(blank_frame)
+    pipeline = SurveillancePipeline(
+        camera_id="cam1",
+        camera_name="Terrace",
+        detector=det,
+        motion_detector=md,
+        timezone=ZoneInfo("UTC"),
+        check_interval_seconds=0.5,
+        heartbeat_seconds=8.0,
+        confirm_frames=2,
+        confirm_window_seconds=5.0,
+        cooldown_seconds=60.0,
+        stationary_suppress_seconds=25.0,
+        on_alert=on_alert,
+    )
+
+    # First detection confirms and fires once
+    assert await pipeline.process_frame(person_frame, now_monotonic=10.0) is None
+    assert await pipeline.process_frame(blank_frame, now_monotonic=11.0) is not None
+    assert len(alerts) == 1
+
+    # Clothes stay continuously in frame with slight wind jitter across > cooldown -> no repeat alarms
+    for ts, dx in [(20.0, 2), (30.0, -2), (40.0, 1), (50.0, 0), (60.0, 2), (75.0, -1), (85.0, 0)]:
+        det.dets = [Detection("person", 0.72, (100 + dx, 100, 180 + dx, 260))]
+        assert await pipeline.process_frame(blank_frame, now_monotonic=ts) is None
+    assert len(alerts) == 1
+
+    # Real visitor enters elsewhere -> alerts immediately while hanging clothes remain suppressed
+    det.dets = [
+        Detection("person", 0.72, (100, 100, 180, 260)),
+        Detection("person", 0.90, (420, 80, 520, 310)),
+    ]
+    assert await pipeline.process_frame(person_frame, now_monotonic=86.0) is None
+    visitor_alert = await pipeline.process_frame(blank_frame, now_monotonic=87.0)
+    assert visitor_alert is not None
+    assert len(alerts) == 2
+    assert [d.bbox for d in visitor_alert.detections] == [(420, 80, 520, 310)]
+
+
+async def test_pipeline_filters_low_conf_static_false_positives(
+    blank_frame: np.ndarray, person_frame: np.ndarray
+) -> None:
+    alerts: list[SuspectAlert] = []
+
+    async def on_alert(alert: SuspectAlert) -> None:
+        alerts.append(alert)
+
+    class _StaticClothesDet:
+        name = "yolo"
+
+        def __init__(self, bbox: tuple[int, int, int, int], conf: float) -> None:
+            self.bbox = bbox
+            self.conf = conf
+
+        def detect(self, _frame: np.ndarray) -> list[Detection]:
+            return [Detection("person", self.conf, self.bbox)]
+
+    # person_frame has motion around (240..360, 80..280); clothes sit at (10..90, 80..250)
+    det = _StaticClothesDet((10, 80, 90, 250), conf=0.54)
+    md = MotionDetector(sensitivity=20.0, min_area_ratio=0.01)
+    md.update(blank_frame)
+
+    pipeline = SurveillancePipeline(
+        camera_id="cam1",
+        camera_name="Terrace",
+        detector=det,
+        motion_detector=md,
+        timezone=ZoneInfo("UTC"),
+        check_interval_seconds=0.1,
+        confirm_frames=1,
+        static_confidence=0.62,
+        on_alert=on_alert,
+    )
+    assert await pipeline.process_frame(person_frame, now_monotonic=1.0) is None
+    assert alerts == []
+
+    # Same confidence WITH overlapping motion DOES fire
+    det.bbox = (240, 80, 360, 280)
+    md.update(blank_frame)
+    assert await pipeline.process_frame(person_frame, now_monotonic=2.0) is not None
+    assert len(alerts) == 1
+
+
+async def test_pipeline_gemini_rejection_cache_and_view_scoped_ignore(
+    person_frame: np.ndarray,
+) -> None:
+    from ai_cam.ai.vision import _PROMPT, VisionVerdict
+
+    assert "clothes" in _PROMPT.lower()
+
+    alerts: list[SuspectAlert] = []
+
+    async def on_alert(alert: SuspectAlert) -> None:
+        alerts.append(alert)
+
+    class _StubDet:
+        name = "yolo"
+
+        def detect(self, _frame: np.ndarray) -> list[Detection]:
+            return [Detection("person", 0.78, (100, 100, 180, 260))]
+
+    gemini_calls = 0
+
+    class _ClothesRejector:
+        async def analyze(self, _raw_jpeg: bytes) -> VisionVerdict:
+            nonlocal gemini_calls
+            gemini_calls += 1
+            return VisionVerdict(
+                person_visible=False, suspicious=False, summary="Hanging shirts on clothesline."
+            )
+
+    current_view = "Clothesline"
+    pipeline = SurveillancePipeline(
+        camera_id="cam1",
+        camera_name="Terrace",
+        detector=_StubDet(),
+        motion_detector=MotionDetector(),
+        timezone=ZoneInfo("UTC"),
+        check_interval_seconds=0.1,
+        confirm_frames=1,
+        get_view_key=lambda: current_view,
+        vision_verifier=_ClothesRejector(),  # type: ignore[arg-type]
+        vision_gate_alerts=True,
+        gemini_reject_suppress_seconds=600.0,
+        on_alert=on_alert,
+    )
+
+    assert await pipeline.process_frame(person_frame, now_monotonic=10.0) is None
+    assert gemini_calls == 1
+    # Next heartbeat check on same view hits ignore cache and does not call Gemini again
+    assert await pipeline.process_frame(person_frame, now_monotonic=20.0) is None
+    assert gemini_calls == 1
+
+    # On a different checkpoint view, detection is NOT muted; once gated off, manual /ignore works
+    pipeline.vision_gate_alerts = False
+    current_view = "Gate"
+    assert await pipeline.process_frame(person_frame, now_monotonic=30.0) is not None
+    assert len(alerts) == 1
+    assert pipeline.ignore_last_alert(ttl_seconds=3600.0, now_monotonic=31.0) == 1
+    assert await pipeline.process_frame(person_frame, now_monotonic=100.0) is None
+    assert len(alerts) == 1
+    assert pipeline.clear_ignored_zones() >= 1
+
+
+async def test_pipeline_allows_mid_confirmation_pause_and_high_conf_override(
+    blank_frame: np.ndarray, person_frame: np.ndarray
+) -> None:
+    alerts: list[SuspectAlert] = []
+
+    async def on_alert(alert: SuspectAlert) -> None:
+        alerts.append(alert)
+
+    class _DynamicDet:
+        name = "yolo"
+
+        def __init__(self) -> None:
+            self.dets = [Detection("person", 0.55, (240, 80, 360, 280))]
+
+        def detect(self, _frame: np.ndarray) -> list[Detection]:
+            return list(self.dets)
+
+    det = _DynamicDet()
+    md = MotionDetector(sensitivity=20.0, min_area_ratio=0.01)
+    md.update(blank_frame)
+
+    pipeline = SurveillancePipeline(
+        camera_id="cam1",
+        camera_name="Gate",
+        detector=det,
+        motion_detector=md,
+        timezone=ZoneInfo("UTC"),
+        check_interval_seconds=0.1,
+        heartbeat_seconds=8.0,
+        confirm_frames=2,
+        confirm_window_seconds=5.0,
+        cooldown_seconds=10.0,
+        static_confidence=0.62,
+        stationary_suppress_seconds=25.0,
+        on_alert=on_alert,
+    )
+
+    # Frame 1 has overlapping motion (hit 1/2); frame 2 freezes still at same 0.55 conf -> still confirms!
+    assert await pipeline.process_frame(person_frame, now_monotonic=10.0) is None
+    md.update(person_frame)  # zero out motion before frame 2
+    assert await pipeline.process_frame(person_frame, now_monotonic=11.0) is not None
+    assert len(alerts) == 1
+
+    # Low-confidence wind sway at same box stays suppressed after cooldown
+    det.dets = [Detection("person", 0.65, (240, 80, 360, 280))]
+    assert await pipeline.process_frame(blank_frame, now_monotonic=25.0) is None
+    assert len(alerts) == 1
+
+    # High-confidence moving person directly in front of anchored spot overrides anchor
+    det.dets = [Detection("person", 0.90, (240, 80, 360, 280))]
+    md.update(blank_frame)
+    assert await pipeline.process_frame(person_frame, now_monotonic=26.0) is None
+    md.update(blank_frame)
+    assert await pipeline.process_frame(person_frame, now_monotonic=27.0) is not None
+    assert len(alerts) == 2
+
+
+def test_parse_gemini_handles_thought_parts_and_string_booleans() -> None:
+    raw = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "thinking about laundry..."},
+                        {
+                            "text": '{"person_visible": "false", "suspicious": "false", "summary": "Hanging shirt."}'
+                        },
+                    ]
+                }
+            }
+        ]
+    }
+    verdict = _parse_gemini_response(raw)
+    assert verdict.person_visible is False
+    assert verdict.suspicious is False
+    assert verdict.summary == "Hanging shirt."
+
+
+async def test_pipeline_alerts_when_human_visible_even_if_not_suspicious(
+    person_frame: np.ndarray,
+) -> None:
+    from ai_cam.ai.vision import VisionVerdict
+
+    alerts: list[SuspectAlert] = []
+
+    async def on_alert(alert: SuspectAlert) -> None:
+        alerts.append(alert)
+
+    class _CasualHumanVerifier:
+        async def analyze(self, _raw_jpeg: bytes) -> VisionVerdict:
+            return VisionVerdict(
+                person_visible=True,
+                suspicious=False,
+                summary="Person walking through courtyard.",
+            )
+
+    pipeline = SurveillancePipeline(
+        camera_id="cam1",
+        camera_name="Gate",
+        detector=_StubDetector(should_detect=True),
+        motion_detector=MotionDetector(),
+        timezone=ZoneInfo("UTC"),
+        confirm_frames=1,
+        vision_verifier=_CasualHumanVerifier(),  # type: ignore[arg-type]
+        vision_gate_alerts=True,
+        on_alert=on_alert,
+    )
+
+    alert = await pipeline.process_frame(person_frame, now_monotonic=20.0)
+    assert alert is not None
+    assert len(alerts) == 1
+    assert alert.vision_verdict is not None
+    assert "courtyard" in alert.vision_verdict.summary

@@ -41,6 +41,7 @@ def _register_bot_commands(
             "/move <code>left|right|up|down</code> — Rotate camera &amp; snap\n"
             "/patrol <code>on|off</code> — Enable or pause 24/7 auto-rotate\n"
             "/arm / /disarm — Enable or pause AI suspect alerts\n"
+            "/ignore [hours|clear] — Mute/unmute the last false-alarm spot\n"
             "/record <code>24x7|schedule|event|off</code> — Switch recording mode\n"
             "/login — Send fresh QR code to connect/renew ezyKam+"
         )
@@ -130,6 +131,26 @@ def _register_bot_commands(
         await source.send_snapshot(chat_id)
         return None
 
+    async def cmd_ignore(_chat_id: str, arg: str) -> str:
+        clean = arg.strip().lower()
+        if clean in {"clear", "reset", "off"}:
+            cleared = source.clear_ignored_zones()
+            return f"🧹 Cleared {cleared} ignored false-alarm zone(s)."
+        hours = 6.0
+        if clean:
+            try:
+                hours = max(0.5, min(72.0, float(clean)))
+            except ValueError:
+                return "Usage: <code>/ignore</code> [hours] or <code>/ignore clear</code>"
+        ignore_fn = getattr(source, "ignore_last_alert", None)
+        count = ignore_fn(ttl_seconds=hours * 3600.0) if callable(ignore_fn) else 0
+        if not count:
+            return "ℹ️ No recent alert to ignore."
+        return (
+            f"🙈 Muted the last false-alarm spot for {hours:g}h. "
+            "Use <code>/ignore clear</code> to undo."
+        )
+
     for name, fn in (
         ("start", cmd_help),
         ("help", cmd_help),
@@ -138,6 +159,7 @@ def _register_bot_commands(
         ("clip", cmd_clip),
         ("arm", cmd_arm),
         ("disarm", cmd_disarm),
+        ("ignore", cmd_ignore),
         ("record", cmd_record),
         ("login", cmd_login),
         ("patrol", cmd_patrol),

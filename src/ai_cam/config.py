@@ -77,6 +77,8 @@ class AppConfig:
     ai_backend: str = "auto"  # auto | yolo | onnx | motion
     ai_model: str = "yolo11n.pt"
     ai_confidence: float = 0.45
+    ai_static_confidence: float = 0.54
+    ai_stationary_suppress_seconds: float = 25.0
     ai_target_classes: tuple[str, ...] = ("person",)
     ai_motion_sensitivity: float = 25.0
     ai_motion_min_area_ratio: float = 0.008
@@ -193,6 +195,12 @@ class AppConfig:
             ai_backend=ai_backend,
             ai_model=(os.getenv("AI_MODEL") or "yolo11n.pt").strip(),
             ai_confidence=_parse_float(os.getenv("AI_CONFIDENCE"), 0.45, minimum=0.05),
+            ai_static_confidence=_parse_float(
+                os.getenv("AI_STATIC_CONFIDENCE"), 0.54, minimum=0.05
+            ),
+            ai_stationary_suppress_seconds=_parse_float(
+                os.getenv("AI_STATIONARY_SUPPRESS_SECONDS"), 25.0, minimum=0.0
+            ),
             ai_target_classes=_parse_csv(os.getenv("AI_TARGET_CLASSES"), ("person",)),
             ai_motion_sensitivity=_parse_float(
                 os.getenv("AI_MOTION_SENSITIVITY"), 25.0, minimum=1.0

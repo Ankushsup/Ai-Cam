@@ -411,6 +411,8 @@ class EzykamCloudSource:
             confirm_frames=self.config.ai_confirm_frames,
             confirm_window_seconds=self.config.ai_confirm_window_seconds,
             cooldown_seconds=self.config.alert_cooldown_seconds,
+            static_confidence=self.config.ai_static_confidence,
+            stationary_suppress_seconds=self.config.ai_stationary_suppress_seconds,
             vision_verifier=self._vision,
             vision_gate_alerts=self.config.gemini_gate_alerts,
             on_alert=self._on_suspect_alert,
@@ -442,6 +444,9 @@ class EzykamCloudSource:
             checkpoints=checkpoints,
             on_before_move=pipeline.suppress_for_ptz,
             get_latest_frame=recorder.get_latest_frame,
+        )
+        pipeline.get_view_key = (
+            lambda p=patrol: p.current_checkpoint.name if p.current_checkpoint is not None else ""
         )
         patrol.start()
 
@@ -651,6 +656,18 @@ class EzykamCloudSource:
         for managed in self._cameras.values():
             if managed.patrol is not None:
                 managed.patrol.set_enabled(enabled)
+
+    def ignore_last_alert(self, *, ttl_seconds: float = 21600.0) -> int:
+        candidates = [
+            m.pipeline for m in self._cameras.values() if m.pipeline._last_alert_context is not None
+        ]
+        if not candidates:
+            return 0
+        latest = max(candidates, key=lambda p: p._last_alert_at)
+        return latest.ignore_last_alert(ttl_seconds=ttl_seconds)
+
+    def clear_ignored_zones(self) -> int:
+        return sum(m.pipeline.clear_ignored_zones() for m in self._cameras.values())
 
     async def move_camera(self, direction: str, duration: float = 1.0) -> list[str]:
         if self._client is None:
