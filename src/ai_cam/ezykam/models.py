@@ -6,10 +6,11 @@ Adapted from JerryInd/EzyKam-HA-integration (MIT License).
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Any, Mapping
+from typing import Any
 
 from .redact import mask, redact_url
 
@@ -33,7 +34,7 @@ DEFAULT_QR_TOKEN_TTL_MS = 300_000
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def fingerprint(value: str | None) -> str:
@@ -74,7 +75,12 @@ class AuthSession:
 
     @property
     def age_seconds(self) -> float:
-        return (_utcnow() - self.acquired_at).total_seconds()
+        acquired = (
+            self.acquired_at
+            if self.acquired_at.tzinfo is not None
+            else self.acquired_at.replace(tzinfo=UTC)
+        )
+        return (_utcnow() - acquired).total_seconds()
 
     @property
     def age_hours(self) -> float:
@@ -104,7 +110,7 @@ class AuthSession:
             try:
                 acquired = datetime.fromisoformat(raw_acquired)
                 if acquired.tzinfo is None:
-                    acquired = acquired.replace(tzinfo=timezone.utc)
+                    acquired = acquired.replace(tzinfo=UTC)
             except ValueError:
                 acquired = _utcnow()
         return cls(
@@ -161,8 +167,8 @@ class QrChallenge:
         if match:
             created_ms = int(match.group("created"))
             expires_ms = int(match.group("expires"))
-            created = datetime.fromtimestamp(created_ms / 1000, tz=timezone.utc)
-            expires = datetime.fromtimestamp(expires_ms / 1000, tz=timezone.utc)
+            created = datetime.fromtimestamp(created_ms / 1000, tz=UTC)
+            expires = datetime.fromtimestamp(expires_ms / 1000, tz=UTC)
         if expires is None:
             expires = created + timedelta(milliseconds=DEFAULT_QR_TOKEN_TTL_MS)
         return cls(token=token, region=region, created_at=created, expires_at=expires)

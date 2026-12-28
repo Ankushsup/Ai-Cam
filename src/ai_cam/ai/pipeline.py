@@ -97,6 +97,12 @@ class SurveillancePipeline:
         current = now or datetime.now(self.timezone)
         return is_in_schedule(self.schedule_spec, current)
 
+    def _is_aborted(self, now_monotonic: float | None) -> bool:
+        if not self.enabled:
+            return True
+        current_mono = time.monotonic() if now_monotonic is None else now_monotonic
+        return current_mono < self._suppressed_until
+
     async def process_frame(self, frame_bgr: np.ndarray, *, now_monotonic: float | None = None) -> SuspectAlert | None:
         """Inspect a BGR frame if armed and interval allows. Returns SuspectAlert if triggered."""
         now_dt = datetime.now(self.timezone)
@@ -138,6 +144,9 @@ class SurveillancePipeline:
                 self.total_ai_runs += 1
                 detections = await asyncio.to_thread(self.detector.detect, frame_bgr)
 
+            if self._is_aborted(now_monotonic):
+                return None
+
             if not detections:
                 return None
 
@@ -160,6 +169,8 @@ class SurveillancePipeline:
             verdict: VisionVerdict | None = None
             if self.vision_verifier is not None and self.vision_gate_alerts:
                 verdict = await self.vision_verifier.analyze(raw_jpeg)
+                if self._is_aborted(now_monotonic):
+                    return None
                 if not verdict.person_visible or not verdict.suspicious:
                     _LOGGER.info(
                         "Gemini gated alert on %s: %s",

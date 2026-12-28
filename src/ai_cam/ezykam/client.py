@@ -11,7 +11,8 @@ import json
 import logging
 import secrets
 import time
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any, Self
 
 import aiohttp
 from yarl import URL
@@ -129,7 +130,7 @@ class EzykamClient:
         if self._owns_session and not self._session.closed:
             await self._session.close()
 
-    async def __aenter__(self) -> EzykamClient:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *_exc: object) -> None:
@@ -226,7 +227,7 @@ class EzykamClient:
                 raw = await response.text()
                 self.last_set_cookies = _describe_set_cookies(response)
                 self._absorb_cookies(response)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             _LOGGER.debug("Timeout on %s", path)
             raise EzykamTransportError(f"Timeout calling {path}") from exc
         except aiohttp.ClientError as exc:

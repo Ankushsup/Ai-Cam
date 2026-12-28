@@ -6,8 +6,8 @@ import asyncio
 import html
 import logging
 import time
+from collections.abc import Coroutine
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 from ..ai import (
@@ -87,11 +87,32 @@ class EzykamCloudSource:
         self._stop = asyncio.Event()
         self._wake_supervisor = asyncio.Event()
         self._login_lock = asyncio.Lock()
+        self._expiry_lock = asyncio.Lock()
         self._active_login_flow: QrLoginFlow | None = None
         self._expiry_warned_sid: str = ""
         self._expired_notified_sid: str = ""
         self._supervisor_task: asyncio.Task[None] | None = None
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._bg_tasks: set[asyncio.Task[None]] = set()
+
+    def _spawn_task(self, coro: Coroutine[Any, Any, Any], *, name: str) -> asyncio.Task[None]:
+        task = asyncio.create_task(coro, name=name)
+        self._bg_tasks.add(task)
+
+        def _on_done(done: asyncio.Task[None]) -> None:
+            self._bg_tasks.discard(done)
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                _LOGGER.warning("Background task %s failed: %s", done.get_name(), exc)
+
+        task.add_done_callback(_on_done)
+        return task
+
+    def request_qr_login_if_unauthenticated(self, *, chat_id: str | None = None) -> None:
+        if self._client is not None and not self._client.is_authenticated:
+            self._spawn_task(self.trigger_qr_login(chat_id=chat_id), name="ezykam-paired-qr")
 
     async def start(self) -> None:
         self._stop.clear()
@@ -123,7 +144,7 @@ class EzykamCloudSource:
                     "🔐 <b>Ai-Cam started without an EzyKam+ login.</b>\n"
                     "Sending a QR code now — open <b>ezyKam+</b> → <b>Scan</b> to connect."
                 )
-                asyncio.create_task(
+                self._spawn_task(
                     self.trigger_qr_login(chat_id=self.notifier.default_chat_id),
                     name="ezykam-initial-qr",
                 )
@@ -147,13 +168,14 @@ class EzykamCloudSource:
         if self._active_login_flow is not None:
             self._active_login_flow.cancel()
 
-        for task in (self._supervisor_task, self._cleanup_task):
+        for task in (self._supervisor_task, self._cleanup_task, *list(self._bg_tasks)):
             if task is not None:
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
+        self._bg_tasks.clear()
 
         await self._stop_all_cameras()
 
@@ -224,11 +246,12 @@ class EzykamCloudSource:
                 self._active_login_flow = None
 
     async def _sleep_or_wake(self, seconds: float) -> None:
-        self._wake_supervisor.clear()
         try:
             await asyncio.wait_for(self._wake_supervisor.wait(), timeout=seconds)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
+        finally:
+            self._wake_supervisor.clear()
 
     async def _supervisor_loop(self) -> None:
         while not self._stop.is_set():
@@ -269,30 +292,37 @@ class EzykamCloudSource:
         if auth.age_hours >= SESSION_WARN_AGE_HOURS and self._expiry_warned_sid != auth.sid_fingerprint:
             self._expiry_warned_sid = auth.sid_fingerprint
             remaining_h = max(0.0, SESSION_LIFETIME_DAYS * 24.0 - auth.age_hours)
-            asyncio.create_task(
+            self._spawn_task(
                 self.notifier.send_message(
                     f"⚠️ <b>EzyKam+ session expires soon</b> (~{remaining_h:.0f}h left).\n"
-                    "Send /login whenever convenient to scan a fresh QR code."
-                )
+                    "Send /login whenever convenient to scan a fresh QR code.",
+                    broadcast=True,
+                ),
+                name="ezykam-expiry-warn",
             )
 
     async def _handle_session_expired(self) -> None:
         if self._client is None:
             return
-        sid_fp = self._client.auth.sid_fingerprint
-        _LOGGER.warning("EzyKam+ session expired (%s)", sid_fp)
-        await self._stop_all_cameras()
-        if self._mqtt is not None:
-            await self._mqtt.stop()
-            self._mqtt = None
-
-        if self._expired_notified_sid != sid_fp:
+        async with self._expiry_lock:
+            if self._client is None:
+                return
+            sid_fp = self._client.auth.sid_fingerprint
+            if self._expired_notified_sid == sid_fp:
+                return
             self._expired_notified_sid = sid_fp
+            _LOGGER.warning("EzyKam+ session expired (%s)", sid_fp)
+            await self._stop_all_cameras()
+            if self._mqtt is not None:
+                await self._mqtt.stop()
+                self._mqtt = None
+
             await self.notifier.send_message(
                 "🔴 <b>EzyKam+ web session expired (3-day cloud limit).</b>\n"
-                "Sending a fresh QR code — scan it with <b>ezyKam+</b> to resume monitoring."
+                "Sending a fresh QR code — scan it with <b>ezyKam+</b> to resume monitoring.",
+                broadcast=True,
             )
-            asyncio.create_task(
+            self._spawn_task(
                 self.trigger_qr_login(chat_id=self.config.telegram_chat_id),
                 name="ezykam-reauth-qr",
             )
@@ -490,7 +520,7 @@ class EzykamCloudSource:
 
             except SessionExpiredError:
                 managed.last_error = "Session expired"
-                asyncio.create_task(self._handle_session_expired())
+                self._spawn_task(self._handle_session_expired(), name="ezykam-session-expired")
                 return
             except asyncio.CancelledError:
                 raise
@@ -554,27 +584,32 @@ class EzykamCloudSource:
             alert.annotated_jpeg,
             caption=caption,
             filename=f"alert_{alert.timestamp.strftime('%Y%m%d_%H%M%S')}.jpg",
+            broadcast=True,
         )
 
         # 2. If Gemini is enabled in non-gating mode, enrich with AI description asynchronously
         if self._vision is not None and not self.config.gemini_gate_alerts:
-            asyncio.create_task(self._send_vision_followup(alert))
+            self._spawn_task(self._send_vision_followup(alert), name="ezykam-vision-followup")
 
         # 3. Pause patrol so camera keeps watching the suspect + export pre/post clip
         if managed is not None:
             if managed.patrol is not None:
                 managed.patrol.notify_suspect_seen(self.config.alert_cooldown_seconds)
-            asyncio.create_task(self._send_alert_clip(managed, alert))
+            self._spawn_task(self._send_alert_clip(managed, alert), name="ezykam-alert-clip")
 
     async def _send_vision_followup(self, alert: SuspectAlert) -> None:
         if self._vision is None:
             return
-        verdict = await self._vision.analyze(alert.raw_jpeg)
-        icon = "⚠️" if verdict.suspicious else "ℹ️"
-        await self.notifier.send_message(
-            f"{icon} <b>AI Image Check ({html.escape(alert.camera_name)}):</b>\n"
-            f"{html.escape(verdict.summary)}"
-        )
+        try:
+            verdict = await self._vision.analyze(alert.raw_jpeg)
+            icon = "⚠️" if verdict.suspicious else "ℹ️"
+            await self.notifier.send_message(
+                f"{icon} <b>AI Image Check ({html.escape(alert.camera_name)}):</b>\n"
+                f"{html.escape(verdict.summary)}",
+                broadcast=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Failed to send vision follow-up: %s", exc)
 
     async def _send_alert_clip(self, managed: _ManagedCamera, alert: SuspectAlert) -> None:
         try:
@@ -585,6 +620,7 @@ class EzykamCloudSource:
             await self.notifier.send_video(
                 clip_path,
                 caption=f"🎥 <b>Clip:</b> {html.escape(alert.camera_name)} ({alert.timestamp.strftime('%I:%M:%S %p')})",
+                broadcast=True,
             )
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Failed to export/send alert clip: %s", exc)

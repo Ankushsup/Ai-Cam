@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 _LOGGER = logging.getLogger(__name__)
@@ -46,7 +46,7 @@ class StorageManager:
             if not root.exists():
                 continue
             for path in root.rglob("*"):
-                if not path.is_file():
+                if not path.is_file() or path.name.startswith("."):
                     continue
                 if path.suffix.lower() not in _MANAGED_EXTENSIONS:
                     continue
@@ -67,7 +67,7 @@ class StorageManager:
 
     def cleanup(self, *, now: datetime | None = None) -> int:
         """Remove expired files and trim oldest files if exceeding max_storage_bytes."""
-        current = now or datetime.now(timezone.utc)
+        current = now or datetime.now(UTC)
         cutoff_ts = (current - timedelta(days=self.retention_days)).timestamp()
 
         files = self._iter_managed_files()
@@ -76,10 +76,9 @@ class StorageManager:
         total_bytes = 0
 
         for path, mtime, size in files:
-            if mtime < cutoff_ts:
-                if self._unlink_quietly(path):
-                    deleted += 1
-                    continue
+            if mtime < cutoff_ts and self._unlink_quietly(path):
+                deleted += 1
+                continue
             remaining.append((path, mtime, size))
             total_bytes += size
 

@@ -11,8 +11,9 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any
 
 from .client import EzykamClient
 from .errors import EzykamProtocolError, EzykamTransportError
@@ -417,7 +418,7 @@ class WebRtcSession:
         self._started = True
         try:
             await asyncio.wait_for(self._answer_event.wait(), timeout=_ANSWER_TIMEOUT)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             self.stats.errors.append("no answer within timeout")
             raise EzykamTransportError(
                 f"No SDP answer from {self.camera.device_id} within {_ANSWER_TIMEOUT}s"
@@ -597,8 +598,8 @@ class WebRtcSession:
                 msg = {"type": "disconnect", "reason": 4}
                 payload = self._channel.encode(PROTOCOL_SIGNALING, TYPE_DISCONNECT, msg)
                 await self.mqtt.publish(self._channel.out_topic, payload, qos=1)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Failed to publish WebRTC disconnect: %s", exc)
             self._channel = None
 
         for task in self._tasks:
@@ -608,8 +609,8 @@ class WebRtcSession:
                 await task
             except asyncio.CancelledError:
                 pass
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("WebRTC task exited with error during stop: %s", exc)
         self._tasks.clear()
 
         pc = self._pc
@@ -617,7 +618,7 @@ class WebRtcSession:
         if pc is not None:
             try:
                 await pc.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Failed to close peer connection: %s", exc)
         self._started = False
         self._mark_ended("stopped")

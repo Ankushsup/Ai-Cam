@@ -84,6 +84,7 @@ class PtzPatrolController:
         self._index = 0
         self._cp_pos = 0
         self._ref_cache: dict[str, np.ndarray] = {}
+        self._motor = asyncio.Lock()
         self._hold_until: float = 0.0
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
@@ -148,6 +149,15 @@ class PtzPatrolController:
             self._ref_cache[path_str] = img
         return img
 
+    def _fresh_frame(self, max_age_seconds: float = 5.0) -> np.ndarray | None:
+        latest = self.get_latest_frame() if self.get_latest_frame is not None else None
+        if latest is None:
+            return None
+        frame, captured = latest
+        if (datetime.now(captured.tzinfo) - captured).total_seconds() > max_age_seconds:
+            return None
+        return frame
+
     async def _align_to_checkpoint(self, cp: PatrolCheckpoint) -> None:
         if not cp.reference_image or self.get_latest_frame is None:
             return
@@ -155,10 +165,11 @@ class PtzPatrolController:
         if ref is None:
             return
         await asyncio.sleep(self.settle_seconds)
-        latest = self.get_latest_frame()
-        if latest is None:
+        if not self.enabled or self._stop.is_set() or time.monotonic() < self._hold_until:
             return
-        live_bgr, _ = latest
+        live_bgr = self._fresh_frame()
+        if live_bgr is None:
+            return
         dx_norm, conf = await asyncio.to_thread(estimate_horizontal_shift, ref, live_bgr)
         if conf < 0.45 or abs(dx_norm) < 0.08:
             return
@@ -183,9 +194,8 @@ class PtzPatrolController:
         if len(self.checkpoints) >= 2:
             curr = self.current_checkpoint
             assert curr is not None
-            self._cp_pos = (self._cp_pos + 1) % len(self._visit_order)
-            nxt = self.current_checkpoint
-            assert nxt is not None
+            next_pos = (self._cp_pos + 1) % len(self._visit_order)
+            nxt = self.checkpoints[self._visit_order[next_pos]]
             pan_delta = nxt.offset_seconds - curr.offset_seconds
             tilt_curr = checkpoint_tilt_offset(curr)
             tilt_nxt = checkpoint_tilt_offset(nxt)
@@ -228,6 +238,7 @@ class PtzPatrolController:
                         await asyncio.sleep(0.25)
                     await _do_tilt()
 
+                self._cp_pos = next_pos
                 self.moves_completed += 1
                 self.last_direction = (
                     actions[0]
@@ -236,6 +247,7 @@ class PtzPatrolController:
                 ) + f"->{nxt.name}"
                 await self._align_to_checkpoint(nxt)
             else:
+                self._cp_pos = next_pos
                 self.last_direction = f"HOLD->{nxt.name}"
             self.last_error = ""
             return self.last_direction
@@ -253,11 +265,12 @@ class PtzPatrolController:
         return direction
 
     async def _sleep_or_wake(self, timeout: float) -> None:
-        self._wake.clear()
         try:
             await asyncio.wait_for(self._wake.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
+        finally:
+            self._wake.clear()
 
     async def _run(self) -> None:
         initial_dwell = (
@@ -273,7 +286,9 @@ class PtzPatrolController:
             and self.get_latest_frame is not None
         ):
             try:
-                await self._align_to_checkpoint(self.checkpoints[0])
+                async with self._motor:
+                    if self.is_scheduled_now():
+                        await self._align_to_checkpoint(self.checkpoints[0])
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("Initial checkpoint align skipped: %s", exc)
             if len(self.checkpoints) >= 2 and initial_dwell > 15.0:
@@ -290,7 +305,10 @@ class PtzPatrolController:
                     await self._sleep_or_wake(min(10.0, self._hold_until - now))
                     continue
 
-                move_desc = await self.step_once()
+                async with self._motor:
+                    if not self.is_scheduled_now() or time.monotonic() < self._hold_until:
+                        continue
+                    move_desc = await self.step_once()
                 cp = self.current_checkpoint
                 dwell = cp.dwell_seconds if cp is not None else self.dwell_seconds
                 _LOGGER.info(

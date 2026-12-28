@@ -189,6 +189,7 @@ async def test_checkpoint_patrol_ping_pong_and_single_fixed() -> None:
 
 async def test_checkpoint_drift_alignment_nudges_camera(tmp_path) -> None:
     from datetime import datetime
+
     import cv2
 
     from ai_cam.sources.checkpoints import PatrolCheckpoint
@@ -256,5 +257,62 @@ async def test_checkpoint_patrol_executes_vertical_tilt_moves() -> None:
         ("UP", 0.8),
         ("RIGHT", 2.5),
     ]
+
+
+async def test_patrol_failed_pan_keeps_current_checkpoint() -> None:
+    import pytest
+
+    from ai_cam.sources.checkpoints import PatrolCheckpoint
+
+    class _OfflineClient(_StubPtzClient):
+        async def ptz_nudge(self, *_args, **_kwargs) -> None:
+            raise ConnectionError("offline")
+
+    cps = [PatrolCheckpoint(name=str(i), offset_seconds=float(i)) for i in range(3)]
+    patrol = PtzPatrolController(
+        client=_OfflineClient(),  # type: ignore[arg-type]
+        device_id="dev",
+        camera_name="test",
+        timezone=ZoneInfo("UTC"),
+        checkpoints=cps,
+    )
+    with pytest.raises(ConnectionError):
+        await patrol.step_once()
+    assert patrol.current_checkpoint is cps[0]
+    assert patrol.moves_completed == 0
+
+
+async def test_patrol_ignores_stale_frames_and_wakes_immediately(tmp_path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    import cv2
+
+    from ai_cam.sources.checkpoints import PatrolCheckpoint
+
+    ref = np.zeros((180, 320, 3), dtype=np.uint8)
+    cv2.rectangle(ref, (110, 45), (160, 130), (255, 255, 255), -1)
+    ref_path = tmp_path / "ref.jpg"
+    cv2.imwrite(str(ref_path), ref)
+    stale_frame = np.roll(ref, shift=48, axis=1)
+    stale_time = datetime.now(UTC) - timedelta(seconds=20)
+
+    client = _StubPtzClient()
+    patrol = PtzPatrolController(
+        client=client,  # type: ignore[arg-type]
+        device_id="dev",
+        camera_name="test",
+        timezone=ZoneInfo("UTC"),
+        settle_seconds=0.5,
+        checkpoints=[PatrolCheckpoint(name="Gate", reference_image=str(ref_path))],
+        get_latest_frame=lambda: (stale_frame, stale_time),
+    )
+    await patrol._align_to_checkpoint(patrol.checkpoints[0])
+    assert client.calls == []
+
+    # Setting wake before _sleep_or_wake must wake immediately instead of sleeping
+    import asyncio
+
+    patrol.set_enabled(True)
+    await asyncio.wait_for(patrol._sleep_or_wake(30.0), timeout=0.5)
 
 

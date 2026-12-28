@@ -11,8 +11,9 @@ import logging
 import ssl
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any
 from urllib.parse import urlsplit
 
 import aiomqtt
@@ -129,7 +130,7 @@ def format_outbound_candidate(candidate: str) -> str:
 
 
 def normalise_inbound_candidate(candidate: str) -> str:
-    return candidate[2:] if candidate.startswith("a=") else candidate
+    return candidate.removeprefix("a=")
 
 
 @dataclass(slots=True)
@@ -290,7 +291,7 @@ class EzykamMqttClient:
                 )
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=backoff)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
                 backoff = min(backoff * 2, self.max_backoff)
 

@@ -10,7 +10,7 @@ import json
 import logging
 import os
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +47,7 @@ _EXPIRED_CODES = frozenset(
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def save_session(path: Path, session: AuthSession) -> None:
@@ -106,7 +106,7 @@ class QrLoginFlow:
         if self._on_progress is not None:
             try:
                 self._on_progress(message)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _LOGGER.debug("Progress callback raised", exc_info=True)
 
     async def start(self) -> QrChallenge:

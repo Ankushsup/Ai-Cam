@@ -144,3 +144,124 @@ async def test_pipeline_motion_backend_skips_idle_heartbeat(blank_frame: np.ndar
     assert await pipeline.process_frame(blank_frame, now_monotonic=1.0) is None
     assert await pipeline.process_frame(blank_frame, now_monotonic=5.0) is None
     assert pipeline.total_ai_runs == 0
+
+
+async def test_gemini_vision_uses_header_not_query_param() -> None:
+    from ai_cam.ai.vision import GeminiVisionVerifier
+
+    captured: list[tuple[str, dict[str, str]]] = []
+
+    class _FakeResp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def json(self):
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": '{"person_visible": true, "suspicious": false, "summary": "Owner at gate."}'
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+    class _FakeSession:
+        closed = False
+
+        def post(self, url: str, *, json=None, headers=None):
+            captured.append((url, dict(headers or {})))
+            return _FakeResp()
+
+    verifier = GeminiVisionVerifier(
+        api_key="super_secret_gemini_key",
+        session=_FakeSession(),  # type: ignore[arg-type]
+    )
+    verdict = await verifier.analyze(b"jpegbytes")
+    assert verdict.person_visible is True
+    assert verdict.suspicious is False
+    assert len(captured) == 1
+    url, headers = captured[0]
+    assert "super_secret_gemini_key" not in url
+    assert "key=" not in url
+    assert headers["x-goog-api-key"] == "super_secret_gemini_key"
+
+
+async def test_pipeline_aborts_if_suppressed_or_disarmed_mid_flight(
+    person_frame: np.ndarray,
+) -> None:
+    from ai_cam.ai.vision import VisionVerdict
+
+    alerts: list[SuspectAlert] = []
+
+    async def on_alert(alert: SuspectAlert) -> None:
+        alerts.append(alert)
+
+    class _SuppressDuringDetect:
+        name = "stub-yolo"
+
+        def __init__(self) -> None:
+            self.pipeline: SurveillancePipeline | None = None
+
+        def detect(self, _frame: np.ndarray) -> list[Detection]:
+            assert self.pipeline is not None
+            self.pipeline.suppress_for_ptz(5.0, now_monotonic=10.0)
+            return [Detection(label="person", confidence=0.95, bbox=(10, 10, 100, 200))]
+
+    det = _SuppressDuringDetect()
+    pipeline = SurveillancePipeline(
+        camera_id="cam1",
+        camera_name="Gate",
+        detector=det,
+        motion_detector=MotionDetector(),
+        timezone=ZoneInfo("UTC"),
+        confirm_frames=1,
+        on_alert=on_alert,
+    )
+    det.pipeline = pipeline
+    assert await pipeline.process_frame(person_frame, now_monotonic=11.0) is None
+    assert alerts == []
+
+    # Now test disabling during async Gemini vision gating
+    class _DisarmVerifier:
+        async def analyze(self, _raw_jpeg: bytes) -> VisionVerdict:
+            pipeline2.enabled = False
+            return VisionVerdict(person_visible=True, suspicious=True, summary="Person")
+
+    pipeline2 = SurveillancePipeline(
+        camera_id="cam1",
+        camera_name="Gate",
+        detector=_StubDetector(should_detect=True),
+        motion_detector=MotionDetector(),
+        timezone=ZoneInfo("UTC"),
+        confirm_frames=1,
+        vision_verifier=_DisarmVerifier(),  # type: ignore[arg-type]
+        vision_gate_alerts=True,
+        on_alert=on_alert,
+    )
+    assert await pipeline2.process_frame(person_frame, now_monotonic=20.0) is None
+    assert alerts == []
+
+
+async def test_motion_detector_thread_safe_under_concurrent_calls(
+    blank_frame: np.ndarray, person_frame: np.ndarray
+) -> None:
+    import asyncio
+
+    from ai_cam.ai.detector import MotionOnlyDetector
+
+    detector = MotionOnlyDetector()
+    detector.detect(blank_frame)
+    results = await asyncio.gather(
+        *(asyncio.to_thread(detector.detect, person_frame) for _ in range(8))
+    )
+    assert len(results) == 8

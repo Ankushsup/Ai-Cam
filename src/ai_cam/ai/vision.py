@@ -61,8 +61,9 @@ class GeminiVisionVerifier:
     async def analyze(self, image_jpeg: bytes) -> VisionVerdict:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
+            f"{self.model}:generateContent"
         )
+        headers = {"x-goog-api-key": self.api_key}
         payload = {
             "contents": [
                 {
@@ -85,7 +86,7 @@ class GeminiVisionVerifier:
         }
         session = self._get_session()
         try:
-            async with session.post(url, json=payload) as resp:
+            async with session.post(url, json=payload, headers=headers) as resp:
                 if resp.status >= 400:
                     body = await resp.text()
                     _LOGGER.warning("Gemini API returned HTTP %s: %s", resp.status, body[:200])
@@ -97,7 +98,7 @@ class GeminiVisionVerifier:
                     )
                 data = await resp.json()
         except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning("Gemini Vision call failed: %s", exc)
+            _LOGGER.warning("Gemini Vision call failed: %s", type(exc).__name__)
             return VisionVerdict(
                 person_visible=True,
                 suspicious=True,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -60,11 +61,14 @@ class UltralyticsDetector:
         from ultralytics import YOLO  # type: ignore[import-not-found]
 
         self.model = YOLO(model_path)
+        # Multiple camera pipelines can call detect() concurrently via asyncio.to_thread.
+        self._predict_lock = threading.Lock()
         self.confidence = confidence
         self.target_classes = {c.lower() for c in target_classes}
 
     def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
-        results = self.model.predict(frame_bgr, conf=self.confidence, verbose=False)
+        with self._predict_lock:
+            results = self.model.predict(frame_bgr, conf=self.confidence, verbose=False)
         out: list[Detection] = []
         for res in results:
             names = res.names or {}
@@ -77,7 +81,7 @@ class UltralyticsDetector:
                 if self.target_classes and label not in self.target_classes:
                     continue
                 conf = float(box.conf[0].item())
-                x1, y1, x2, y2 = (int(round(v)) for v in box.xyxy[0].tolist())
+                x1, y1, x2, y2 = (round(v) for v in box.xyxy[0].tolist())
                 out.append(Detection(label=label, confidence=conf, bbox=(x1, y1, x2, y2)))
         return out
 
@@ -103,6 +107,7 @@ class OnnxYoloDetector:
         self.session = ort.InferenceSession(
             model_path, providers=["CPUExecutionProvider"]
         )
+        self._predict_lock = threading.Lock()
         self.input_name = self.session.get_inputs()[0].name
         self.confidence = confidence
         self.iou_threshold = iou_threshold
@@ -121,7 +126,8 @@ class OnnxYoloDetector:
         blob = resized.astype(np.float32) / 255.0
         blob = np.transpose(blob, (2, 0, 1))[None, ...]
 
-        outputs = self.session.run(None, {self.input_name: blob})[0]
+        with self._predict_lock:
+            outputs = self.session.run(None, {self.input_name: blob})[0]
         # Expect (1, 4+C, N) for YOLOv8/YOLO11 ONNX exports
         preds = np.squeeze(outputs, axis=0)
         if preds.ndim == 2 and preds.shape[0] < preds.shape[1]:
@@ -190,9 +196,11 @@ class MotionOnlyDetector:
         self._motion = MotionDetector(
             sensitivity=sensitivity, min_area_ratio=min_area_ratio
         )
+        self._lock = threading.Lock()
 
     def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
-        res = self._motion.update(frame_bgr)
+        with self._lock:
+            res = self._motion.update(frame_bgr)
         if not res.has_motion:
             return []
         return [
@@ -226,7 +234,7 @@ def create_detector(
             if choice == "yolo":
                 raise
             _LOGGER.info("ultralytics not installed; checking ONNX / motion fallback")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if choice == "yolo":
                 raise
             _LOGGER.warning("Could not load YOLO (%s); falling back", exc)
@@ -243,7 +251,7 @@ def create_detector(
         except ImportError:
             if choice == "onnx":
                 raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if choice == "onnx":
                 raise
             _LOGGER.warning("Could not load ONNX model (%s); falling back", exc)

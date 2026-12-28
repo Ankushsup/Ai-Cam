@@ -59,7 +59,7 @@ class _FingerprintOnlyCertificate:
 
 def ensure_lenient_dtls_identity() -> bool:
     """Let aiortc validate cameras whose certificates strict DER parsers reject."""
-    global _IDENTITY_PATCHED, _CERT_WARNED
+    global _IDENTITY_PATCHED
     if _IDENTITY_PATCHED:
         return False
 
@@ -72,7 +72,7 @@ def ensure_lenient_dtls_identity() -> bool:
 
     original = Connection.get_peer_certificate
 
-    def _patched(self, as_cryptography: bool = False):  # noqa: ANN001
+    def _patched(self, as_cryptography: bool = False):
         certificate = original(self, as_cryptography=False)
         if not as_cryptography:
             return certificate

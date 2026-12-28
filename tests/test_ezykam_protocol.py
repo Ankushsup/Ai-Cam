@@ -139,3 +139,84 @@ async def test_discover_with_retry_raises_on_persistent_expiry(monkeypatch) -> N
             await discover_with_retry(client, delay=0.01, attempts=2)
     finally:
         await client.close()
+
+
+def test_auth_session_age_handles_naive_datetime() -> None:
+    from datetime import UTC, datetime
+
+    naive_utc = datetime.now(UTC).replace(tzinfo=None)
+    sess = AuthSession(sid="abc", acquired_at=naive_utc)
+    assert 0.0 <= sess.age_seconds < 5.0
+
+
+async def test_ezykam_source_wake_and_single_expiry_guard(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from ai_cam.config import AppConfig
+    from ai_cam.sources.ezykam_source import EzykamCloudSource
+
+    cfg = AppConfig(data_dir=tmp_path, telegram_bot_token="123:tok", telegram_chat_id="111")
+    notifier = AsyncMock()
+    notifier.is_configured = True
+    notifier.default_chat_id = "111"
+    source = EzykamCloudSource(config=cfg, notifier=notifier)
+    source._client = EzykamClient(auth=AuthSession(sid="expired_sid"))
+
+    # Wake signal set before _sleep_or_wake must not be lost
+    source._wake_supervisor.set()
+    await asyncio.wait_for(source._sleep_or_wake(30.0), timeout=0.5)
+
+    # Concurrent session expiry triggers only one expiry notification & QR login
+    qr_calls = 0
+
+    async def fake_qr(*, chat_id: str | None = None) -> bool:
+        nonlocal qr_calls
+        qr_calls += 1
+        return True
+
+    monkeypatch.setattr(source, "trigger_qr_login", fake_qr)
+    try:
+        await asyncio.gather(
+            source._handle_session_expired(),
+            source._handle_session_expired(),
+        )
+        await asyncio.gather(*list(source._bg_tasks))
+        assert notifier.send_message.await_count == 1
+        assert notifier.send_message.await_args.kwargs["broadcast"] is True
+        assert qr_calls == 1
+    finally:
+        await source.stop()
+
+
+async def test_ezykam_source_vision_followup_logs_errors_without_crashing(
+    tmp_path: Path, caplog
+) -> None:
+    from datetime import UTC, datetime
+    from unittest.mock import AsyncMock
+
+    from ai_cam.ai.detector import Detection
+    from ai_cam.ai.pipeline import SuspectAlert
+    from ai_cam.config import AppConfig
+    from ai_cam.sources.ezykam_source import EzykamCloudSource
+
+    cfg = AppConfig(data_dir=tmp_path, telegram_bot_token="123:tok", telegram_chat_id="111")
+    notifier = AsyncMock()
+    notifier.send_message.side_effect = RuntimeError("telegram unreachable")
+    source = EzykamCloudSource(config=cfg, notifier=notifier)
+    source._vision = AsyncMock()
+    source._vision.analyze.return_value = AsyncMock(suspicious=True, summary="Person at door")
+
+    alert = SuspectAlert(
+        camera_id="cam1",
+        camera_name="Gate",
+        timestamp=datetime.now(UTC),
+        detections=[Detection("person", 0.9, (1, 1, 50, 100))],
+        annotated_jpeg=b"a",
+        raw_jpeg=b"r",
+        motion_ratio=0.1,
+        detector_backend="yolo",
+    )
+    caplog.clear()
+    await source._send_vision_followup(alert)
+    assert "Failed to send vision follow-up" in caplog.text

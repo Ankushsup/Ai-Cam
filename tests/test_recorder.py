@@ -70,3 +70,39 @@ async def test_video_recorder_writes_playable_segments_and_clips(
         with av.open(str(seg)) as container:
             total_seg_frames += sum(1 for _ in container.decode(video=0))
     assert total_seg_frames >= 14
+    assert not list(rec_dir.rglob(".tmp_*"))
+    assert not list(alert_dir.rglob(".tmp_*"))
+
+
+async def test_video_recorder_same_second_clips_do_not_collide(
+    tmp_path: Path, blank_frame: np.ndarray, person_frame: np.ndarray
+) -> None:
+    tz = ZoneInfo("UTC")
+    rec_dir = tmp_path / "recordings"
+    alert_dir = tmp_path / "alerts"
+
+    recorder = VideoRecorder(
+        camera_id="cam123456",
+        camera_name="Gate",
+        recordings_dir=rec_dir,
+        alerts_dir=alert_dir,
+        timezone=tz,
+        mode="event",
+        fps=10,
+        pre_seconds=1,
+    )
+    recorder.start()
+    try:
+        recorder.push_frame(blank_frame, now_dt=datetime(2026, 12, 28, 12, 0, 0, tzinfo=tz))
+        t1 = asyncio.create_task(recorder.capture_clip(post_seconds=1, label="suspect"))
+        t2 = asyncio.create_task(recorder.capture_clip(post_seconds=1, label="suspect"))
+        await asyncio.sleep(0.1)
+        for _ in range(12):
+            await asyncio.sleep(0.1)
+            recorder.push_frame(person_frame)
+
+        p1, p2 = await asyncio.gather(t1, t2)
+        assert p1 != p2
+        assert p1.exists() and p2.exists()
+    finally:
+        recorder.stop()

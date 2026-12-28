@@ -42,7 +42,7 @@ class MotionDetector:
 
         scale = self.analysis_width / float(orig_w)
         small_w = self.analysis_width
-        small_h = max(1, int(round(orig_h * scale)))
+        small_h = max(1, round(orig_h * scale))
 
         small = cv2.resize(frame_bgr, (small_w, small_h), interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)

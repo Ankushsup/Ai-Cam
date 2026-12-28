@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import logging
 import signal
-import sys
 from pathlib import Path
 
 from .config import AppConfig
@@ -157,16 +156,16 @@ async def run_daemon(config: AppConfig) -> int:
             config.telegram_chat_id = saved_chat
             _LOGGER.info("Loaded paired Telegram chat ID (%s)", saved_chat)
 
+    if config.camera_source == "rtsp_onvif":
+        rtsp_source = RtspOnvifSource(config=config)
+        await rtsp_source.start()
+        return 0
+
     notifier = TelegramNotifier(
         bot_token=config.telegram_bot_token,
         default_chat_id=config.telegram_chat_id,
         allowed_chat_ids=config.authorized_chat_ids,
     )
-
-    if config.camera_source == "rtsp_onvif":
-        rtsp_source = RtspOnvifSource(config=config)
-        await rtsp_source.start()
-        return 0
 
     source = EzykamCloudSource(config=config, notifier=notifier)
     _register_bot_commands(notifier, source)
@@ -180,11 +179,7 @@ async def run_daemon(config: AppConfig) -> int:
             f"✅ <b>Telegram paired!</b> (Chat ID: <code>{chat_id}</code>)",
             chat_id=chat_id,
         )
-        if source._client is not None and not source._client.is_authenticated:
-            asyncio.create_task(
-                source.trigger_qr_login(chat_id=chat_id),
-                name="ezykam-paired-qr",
-            )
+        source.request_qr_login_if_unauthenticated(chat_id=chat_id)
 
     notifier.on_paired = _on_paired
     if not notifier.is_configured:
