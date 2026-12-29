@@ -137,6 +137,14 @@ class AppConfig:
         return self.data_dir / "checkpoints.json"
 
     @property
+    def learned_zones_path(self) -> Path:
+        return self.data_dir / "learned_zones.json"
+
+    @property
+    def feedback_dataset_dir(self) -> Path:
+        return self.data_dir / "feedback_dataset"
+
+    @property
     def tzinfo(self) -> ZoneInfo:
         try:
             return ZoneInfo(self.timezone)

@@ -12,6 +12,7 @@ from typing import Any
 
 from ..ai import (
     GeminiVisionVerifier,
+    LearnedFeedbackStore,
     MotionDetector,
     ObjectDetector,
     SurveillancePipeline,
@@ -83,6 +84,10 @@ class EzykamCloudSource:
             directories=[config.recordings_dir, config.alerts_dir, config.snapshots_dir],
             max_storage_gb=config.max_storage_gb,
             retention_days=config.retention_days,
+        )
+        self.feedback = LearnedFeedbackStore(
+            zones_path=config.learned_zones_path,
+            dataset_dir=config.feedback_dataset_dir,
         )
 
         self._stop = asyncio.Event()
@@ -446,6 +451,7 @@ class EzykamCloudSource:
             min_person_area_ratio=self.config.ai_min_person_area_ratio,
             vision_verifier=self._vision,
             vision_gate_alerts=self.config.gemini_gate_alerts,
+            feedback_store=self.feedback,
             on_alert=self._on_suspect_alert,
         )
 
@@ -613,6 +619,60 @@ class EzykamCloudSource:
                     await session.stop()
                     managed.session = None
 
+    @staticmethod
+    def _feedback_markup(alert_id: str, *, verdict: str = "") -> dict[str, Any]:
+        if verdict == "false":
+            return {
+                "inline_keyboard": [
+                    [{"text": "🚫 Muted False Alarm (Undo)", "callback_data": f"fb:undo:{alert_id}"}]
+                ]
+            }
+        if verdict == "real":
+            return {
+                "inline_keyboard": [
+                    [{"text": "✅ Verified Real Human (Undo)", "callback_data": f"fb:undo:{alert_id}"}]
+                ]
+            }
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "❌ False Alarm (Learn)", "callback_data": f"fb:false:{alert_id}"},
+                    {"text": "✅ Real Human", "callback_data": f"fb:real:{alert_id}"},
+                ]
+            ]
+        }
+
+    async def handle_feedback_callback(
+        self, _chat_id: str, _message_id: int | None, data: str
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        parts = data.split(":", 2)
+        if len(parts) != 3 or parts[0] != "fb":
+            return "Invalid feedback", None
+        action, alert_id = parts[1], parts[2]
+        if action not in {"false", "real", "undo"}:
+            return "Unknown feedback action", None
+
+        outcome = await asyncio.to_thread(self.feedback.apply_feedback, alert_id, action)
+        if outcome is None:
+            return "Alert record expired — use /ignore to mute the latest spot.", {"inline_keyboard": []}
+
+        if action == "false":
+            for m in self._cameras.values():
+                m.pipeline._hits.clear()
+            return (
+                f"Learned false alarm on {outcome.camera_name} ({outcome.total_zones} active zone(s))",
+                self._feedback_markup(alert_id, verdict="false"),
+            )
+        if action == "real":
+            return (
+                f"Saved verified human sample ({outcome.camera_name})",
+                self._feedback_markup(alert_id, verdict="real"),
+            )
+        return (
+            "Feedback undone",
+            self._feedback_markup(alert_id, verdict=""),
+        )
+
     async def _on_suspect_alert(self, alert: SuspectAlert) -> None:
         top_conf = max((d.confidence for d in alert.detections), default=0.0)
         labels = ", ".join(sorted({d.label for d in alert.detections}))
@@ -623,6 +683,7 @@ class EzykamCloudSource:
             if (managed is not None and managed.patrol is not None)
             else None
         )
+        view_key = cp.name if cp is not None else ""
         zone_line = ""
         if cp is not None:
             breach = False
@@ -644,6 +705,17 @@ class EzykamCloudSource:
             tag = " ⚠️ <b>[ENTRY ZONE BREACH]</b>" if breach else ""
             zone_line = f"\n📍 Zone: <b>{html.escape(cp.name)}</b>{tag}"
 
+        alert_id = await asyncio.to_thread(
+            self.feedback.record_pending_alert,
+            camera_id=alert.camera_id,
+            camera_name=alert.camera_name,
+            view_key=view_key,
+            raw_jpeg=alert.raw_jpeg,
+            frame_shape=alert.frame_shape,
+            detections=alert.detections,
+            timestamp=alert.timestamp,
+        )
+
         caption = (
             f"🚨 <b>SUSPECT ALERT — {html.escape(alert.camera_name)}</b>"
             f"{zone_line}\n"
@@ -659,11 +731,15 @@ class EzykamCloudSource:
             caption=caption,
             filename=f"alert_{alert.timestamp.strftime('%Y%m%d_%H%M%S')}.jpg",
             broadcast=True,
+            reply_markup=self._feedback_markup(alert_id),
         )
 
         # 2. If Gemini is enabled in non-gating mode, enrich with AI description asynchronously
         if self._vision is not None and not self.config.gemini_gate_alerts:
-            self._spawn_task(self._send_vision_followup(alert), name="ezykam-vision-followup")
+            self._spawn_task(
+                self._send_vision_followup(alert, view_key=view_key),
+                name="ezykam-vision-followup",
+            )
 
         # 3. Pause patrol so camera keeps watching the suspect + export pre/post clip
         if managed is not None:
@@ -671,11 +747,24 @@ class EzykamCloudSource:
                 managed.patrol.notify_suspect_seen(self.config.alert_cooldown_seconds)
             self._spawn_task(self._send_alert_clip(managed, alert), name="ezykam-alert-clip")
 
-    async def _send_vision_followup(self, alert: SuspectAlert) -> None:
+    async def _send_vision_followup(
+        self, alert: SuspectAlert, *, view_key: str = ""
+    ) -> None:
         if self._vision is None:
             return
         try:
             verdict = await self._vision.analyze(alert.raw_jpeg)
+            await asyncio.to_thread(
+                self.feedback.record_gemini_verdict,
+                camera_id=alert.camera_id,
+                camera_name=alert.camera_name,
+                view_key=view_key,
+                raw_jpeg=alert.raw_jpeg,
+                frame_shape=alert.frame_shape,
+                detections=alert.detections,
+                person_visible=verdict.person_visible,
+                summary=verdict.summary,
+            )
             icon = "⚠️" if verdict.suspicious else "ℹ️"
             await self.notifier.send_message(
                 f"{icon} <b>AI Image Check ({html.escape(alert.camera_name)}):</b>\n"
@@ -736,7 +825,9 @@ class EzykamCloudSource:
         return latest.ignore_last_alert(ttl_seconds=ttl_seconds)
 
     def clear_ignored_zones(self) -> int:
-        return sum(m.pipeline.clear_ignored_zones() for m in self._cameras.values())
+        cleared = sum(m.pipeline.clear_ignored_zones() for m in self._cameras.values())
+        cleared += self.feedback.clear_zones()
+        return cleared
 
     async def move_camera(self, direction: str, duration: float = 1.0) -> list[str]:
         if self._client is None:
@@ -854,10 +945,12 @@ class EzykamCloudSource:
             left_h = max(0.0, SESSION_LIFETIME_DAYS * 24.0 - age_h)
             auth_line = f"Active ({age_h:.1f}h old, ~{left_h:.0f}h left)"
 
+        fb = self.feedback.stats()
         lines = [
             "🛡️ <b>Ai-Cam Status (Phase 1 Cloud)</b>",
             f"🔑 Session: {auth_line}",
             f"💾 Storage: {storage.total_gb:.2f} / {self.config.max_storage_gb:.0f} GB ({storage.file_count} files)",
+            f"🧠 Learned: {fb['zones']} muted zone(s) | Dataset: {fb['real_samples']} real, {fb['false_samples']} false",
         ]
         cams = self.statuses()
         if not cams:

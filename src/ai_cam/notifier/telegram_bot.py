@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -14,6 +15,9 @@ import aiohttp
 _LOGGER = logging.getLogger(__name__)
 
 CommandHandler = Callable[[str, str], Awaitable[str | None]]
+CallbackHandler = Callable[
+    [str, int | None, str], Awaitable[tuple[str | None, dict[str, Any] | None]]
+]
 
 
 class TelegramNotifier:
@@ -39,6 +43,7 @@ class TelegramNotifier:
         self.on_paired = on_paired
         self._base_url = f"https://api.telegram.org/bot{self.bot_token}"
         self._handlers: dict[str, CommandHandler] = {}
+        self._callback_handlers: dict[str, CallbackHandler] = {}
         self._poll_task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._offset: int = 0
@@ -50,6 +55,9 @@ class TelegramNotifier:
     def register_command(self, command: str, handler: CommandHandler) -> None:
         cmd = command.lstrip("/").lower()
         self._handlers[cmd] = handler
+
+    def register_callback(self, prefix: str, handler: CallbackHandler) -> None:
+        self._callback_handlers[prefix] = handler
 
     def _sanitize_error(self, exc: BaseException) -> str:
         msg = str(exc)
@@ -110,11 +118,16 @@ class TelegramNotifier:
         filename: str = "snapshot.jpg",
         chat_id: str | None = None,
         broadcast: bool = False,
+        reply_markup: dict[str, Any] | None = None,
     ) -> bool:
         if broadcast and chat_id is None:
             return await self._broadcast(
                 lambda target: self.send_photo(
-                    photo_bytes, caption=caption, filename=filename, chat_id=target
+                    photo_bytes,
+                    caption=caption,
+                    filename=filename,
+                    chat_id=target,
+                    reply_markup=reply_markup,
                 )
             )
         target = chat_id or self.default_chat_id
@@ -125,8 +138,42 @@ class TelegramNotifier:
         if caption:
             form.add_field("caption", caption[:1024])
             form.add_field("parse_mode", "HTML")
+        if reply_markup is not None:
+            form.add_field("reply_markup", json.dumps(reply_markup))
         form.add_field("photo", photo_bytes, filename=filename, content_type="image/jpeg")
         return await self._post_form("sendPhoto", form)
+
+    async def answer_callback_query(
+        self,
+        callback_query_id: str,
+        *,
+        text: str = "",
+        show_alert: bool = False,
+    ) -> bool:
+        if not self.bot_token or not callback_query_id:
+            return False
+        payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text[:200]
+        if show_alert:
+            payload["show_alert"] = True
+        return await self._post_json("answerCallbackQuery", payload)
+
+    async def edit_message_reply_markup(
+        self,
+        *,
+        chat_id: str,
+        message_id: int,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> bool:
+        if not self.bot_token or not chat_id:
+            return False
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reply_markup": reply_markup if reply_markup is not None else {"inline_keyboard": []},
+        }
+        return await self._post_json("editMessageReplyMarkup", payload)
 
     async def send_video(
         self,
@@ -226,7 +273,11 @@ class TelegramNotifier:
         session = self._get_session()
         while not self._stop.is_set():
             try:
-                params = {"timeout": 25, "offset": self._offset, "allowed_updates": '["message"]'}
+                params = {
+                    "timeout": 25,
+                    "offset": self._offset,
+                    "allowed_updates": '["message","callback_query"]',
+                }
                 async with session.get(
                     f"{self._base_url}/getUpdates", params=params
                 ) as resp:
@@ -247,7 +298,48 @@ class TelegramNotifier:
                 _LOGGER.debug("Telegram poll error: %s", self._sanitize_error(exc))
                 await asyncio.sleep(5)
 
+    async def _handle_callback_query(self, cb: dict[str, Any]) -> None:
+        cb_id = str(cb.get("id") or "")
+        data = str(cb.get("data") or "")
+        msg = cb.get("message") if isinstance(cb.get("message"), dict) else {}
+        chat = (msg.get("chat") or {}) if isinstance(msg, dict) else {}
+        chat_id = str(chat.get("id") or (cb.get("from") or {}).get("id") or "")
+        raw_mid = msg.get("message_id") if isinstance(msg, dict) else None
+        message_id = int(raw_mid) if isinstance(raw_mid, int) else None
+
+        if not chat_id or (self.allowed_chat_ids and chat_id not in self.allowed_chat_ids):
+            _LOGGER.warning("Ignored Telegram callback from unauthorized chat %s", chat_id)
+            await self.answer_callback_query(cb_id, text="Unauthorized", show_alert=True)
+            return
+
+        matched = [
+            (prefix, fn)
+            for prefix, fn in self._callback_handlers.items()
+            if data.startswith(prefix)
+        ]
+        if not matched:
+            await self.answer_callback_query(cb_id)
+            return
+        _prefix, handler = max(matched, key=lambda item: len(item[0]))
+        try:
+            toast, new_markup = await handler(chat_id, message_id, data)
+            await self.answer_callback_query(cb_id, text=toast or "")
+            if message_id is not None and new_markup is not None:
+                await self.edit_message_reply_markup(
+                    chat_id=chat_id, message_id=message_id, reply_markup=new_markup
+                )
+        except Exception as exc:
+            _LOGGER.exception("Callback handler failed for %s", data[:32])
+            await self.answer_callback_query(
+                cb_id, text=self._sanitize_error(exc), show_alert=True
+            )
+
     async def _handle_update(self, update: dict[str, Any]) -> None:
+        cb = update.get("callback_query")
+        if isinstance(cb, dict):
+            await self._handle_callback_query(cb)
+            return
+
         msg = update.get("message")
         if not isinstance(msg, dict):
             return

@@ -15,6 +15,7 @@ import numpy as np
 
 from ..recorder.schedule import is_in_schedule
 from .detector import Detection, ObjectDetector, annotate_detections, encode_jpeg
+from .feedback import LearnedFeedbackStore
 from .motion import MotionDetector
 from .vision import GeminiVisionVerifier, VisionVerdict
 
@@ -74,6 +75,7 @@ class SuspectAlert:
     motion_ratio: float
     detector_backend: str
     vision_verdict: VisionVerdict | None = None
+    frame_shape: tuple[int, int] = (0, 0)
 
 
 AlertCallback = Callable[[SuspectAlert], Awaitable[None]]
@@ -105,6 +107,7 @@ class SurveillancePipeline:
         get_view_key: Callable[[], str] | None = None,
         vision_verifier: GeminiVisionVerifier | None = None,
         vision_gate_alerts: bool = False,
+        feedback_store: LearnedFeedbackStore | None = None,
         on_alert: AlertCallback | None = None,
     ) -> None:
         self.camera_id = camera_id
@@ -127,6 +130,7 @@ class SurveillancePipeline:
         self.get_view_key = get_view_key
         self.vision_verifier = vision_verifier
         self.vision_gate_alerts = vision_gate_alerts
+        self.feedback_store = feedback_store
         self.on_alert = on_alert
 
         self._last_check_at: float = 0.0
@@ -263,6 +267,15 @@ class SurveillancePipeline:
                 continue
 
             has_overlap = any(_boxes_overlap(det.bbox, mbox) for mbox in motion_boxes)
+            if self.feedback_store is not None:
+                learned = self.feedback_store.match_zone(
+                    camera_id=self.camera_id,
+                    view_key=view_key,
+                    det=det,
+                )
+                # Always allow high-confidence moving humans past muted spots.
+                if learned is not None and not (has_overlap and det.confidence >= 0.82):
+                    continue
             if self._is_tiny_distant_person(det, frame_shape, has_overlap):
                 continue
             if (
@@ -372,6 +385,17 @@ class SurveillancePipeline:
                 verdict = await self.vision_verifier.analyze(raw_jpeg)
                 if self._is_aborted(now_monotonic):
                     return None
+                if self.feedback_store is not None:
+                    self.feedback_store.record_gemini_verdict(
+                        camera_id=self.camera_id,
+                        camera_name=self.camera_name,
+                        view_key=view_key,
+                        raw_jpeg=raw_jpeg,
+                        frame_shape=(int(frame_bgr.shape[0]), int(frame_bgr.shape[1])),
+                        detections=fresh_detections,
+                        person_visible=verdict.person_visible,
+                        summary=verdict.summary,
+                    )
                 if not verdict.person_visible:
                     _LOGGER.info(
                         "Gemini gated non-human detection on %s: %s",
@@ -418,6 +442,7 @@ class SurveillancePipeline:
                 motion_ratio=motion.motion_ratio,
                 detector_backend=getattr(self.detector, "name", "ai"),
                 vision_verdict=verdict,
+                frame_shape=(int(frame_bgr.shape[0]), int(frame_bgr.shape[1])),
             )
 
             if self.on_alert is not None:

@@ -167,6 +167,10 @@ def _register_bot_commands(
     ):
         notifier.register_command(name, fn)
 
+    fb_handler = getattr(source, "handle_feedback_callback", None)
+    if callable(fb_handler):
+        notifier.register_callback("fb:", fb_handler)
+
 
 async def run_daemon(config: AppConfig) -> int:
     _configure_logging(config.log_level)

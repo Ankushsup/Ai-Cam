@@ -203,3 +203,110 @@ async def test_telegram_broadcast_fanout_and_sanitized_errors(
     assert "999:secret_bot_token" not in caplog.text
     assert "<redacted>" in caplog.text
     await notifier.close()
+
+
+async def test_telegram_callback_query_auth_and_feedback_buttons(tmp_path, monkeypatch) -> None:
+    import json
+    from datetime import UTC, datetime
+
+    from ai_cam.ai.detector import Detection, encode_jpeg
+    from ai_cam.ai.pipeline import SuspectAlert
+    from ai_cam.config import AppConfig
+    from ai_cam.main import _register_bot_commands
+    from ai_cam.sources.ezykam_source import EzykamCloudSource
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    notifier = TelegramNotifier(
+        bot_token="123:tok",
+        default_chat_id="111",
+        allowed_chat_ids={"111"},
+    )
+    source = EzykamCloudSource(config=cfg, notifier=notifier)
+    _register_bot_commands(notifier, source)
+
+    posted_forms: list[dict[str, str]] = []
+    posted_json: list[tuple[str, dict]] = []
+
+    async def fake_post_form(method: str, form) -> bool:
+        fields = {field[0]["name"]: str(field[2]) for field in form._fields}
+        fields["_method"] = method
+        posted_forms.append(fields)
+        return True
+
+    async def fake_post_json(method: str, payload: dict) -> bool:
+        posted_json.append((method, payload))
+        return True
+
+    monkeypatch.setattr(notifier, "_post_form", fake_post_form)
+    monkeypatch.setattr(notifier, "_post_json", fake_post_json)
+
+    raw_jpeg = encode_jpeg(__import__("numpy").zeros((360, 640, 3), dtype=__import__("numpy").uint8))
+    alert = SuspectAlert(
+        camera_id="cam1",
+        camera_name="Terrace Camera",
+        timestamp=datetime(2026, 12, 30, 1, 10, tzinfo=UTC),
+        detections=[Detection("person", 0.78, (10, 20, 80, 180))],
+        annotated_jpeg=raw_jpeg,
+        raw_jpeg=raw_jpeg,
+        motion_ratio=0.0,
+        detector_backend="yolo",
+        frame_shape=(360, 640),
+    )
+    await source._on_suspect_alert(alert)
+    assert len(posted_forms) == 1
+    markup = json.loads(posted_forms[0]["reply_markup"])
+    cb_false = markup["inline_keyboard"][0][0]["callback_data"]
+    assert cb_false.startswith("fb:false:")
+
+    # Unauthorized chat callback is rejected without mutating feedback store
+    await notifier._handle_update(
+        {
+            "update_id": 20,
+            "callback_query": {
+                "id": "cb_bad",
+                "from": {"id": 999},
+                "message": {"message_id": 42, "chat": {"id": 999}},
+                "data": cb_false,
+            },
+        }
+    )
+    assert posted_json[-1][0] == "answerCallbackQuery"
+    assert posted_json[-1][1]["show_alert"] is True
+    assert len(source.feedback.zones) == 0
+
+    # Authorized chat marks false alarm -> persists learned zone and updates keyboard
+    posted_json.clear()
+    await notifier._handle_update(
+        {
+            "update_id": 21,
+            "callback_query": {
+                "id": "cb_ok",
+                "from": {"id": 111},
+                "message": {"message_id": 42, "chat": {"id": 111}},
+                "data": cb_false,
+            },
+        }
+    )
+    assert len(source.feedback.zones) == 1
+    assert [m for m, _ in posted_json] == ["answerCallbackQuery", "editMessageReplyMarkup"]
+    updated_kb = posted_json[1][1]["reply_markup"]["inline_keyboard"]
+    cb_undo = updated_kb[0][0]["callback_data"]
+    assert cb_undo.startswith("fb:undo:")
+
+    # Tapping Undo restores original buttons and clears learned zone
+    posted_json.clear()
+    await notifier._handle_update(
+        {
+            "update_id": 22,
+            "callback_query": {
+                "id": "cb_undo",
+                "from": {"id": 111},
+                "message": {"message_id": 42, "chat": {"id": 111}},
+                "data": cb_undo,
+            },
+        }
+    )
+    assert len(source.feedback.zones) == 0
+    assert posted_json[1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == cb_false
+    await source.stop()
+    await notifier.close()
