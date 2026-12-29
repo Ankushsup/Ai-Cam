@@ -20,6 +20,8 @@ def test_config_defaults_and_env_override(tmp_path: Path, monkeypatch) -> None:
                 "AI_TARGET_CLASSES=person,car",
                 "AI_STATIC_CONFIDENCE=0.65",
                 "AI_STATIONARY_SUPPRESS_SECONDS=30",
+                "AI_MIN_PERSON_HEIGHT_RATIO=0.14",
+                "AI_MIN_PERSON_AREA_RATIO=0.004",
                 "MAX_STORAGE_GB=25",
                 "TIMEZONE=Asia/Kolkata",
                 f"DATA_DIR={tmp_path / 'data'}",
@@ -36,6 +38,8 @@ def test_config_defaults_and_env_override(tmp_path: Path, monkeypatch) -> None:
         "AI_TARGET_CLASSES",
         "AI_STATIC_CONFIDENCE",
         "AI_STATIONARY_SUPPRESS_SECONDS",
+        "AI_MIN_PERSON_HEIGHT_RATIO",
+        "AI_MIN_PERSON_AREA_RATIO",
         "MAX_STORAGE_GB",
         "TIMEZONE",
         "DATA_DIR",
@@ -50,6 +54,8 @@ def test_config_defaults_and_env_override(tmp_path: Path, monkeypatch) -> None:
     assert cfg.ai_target_classes == ("person", "car")
     assert cfg.ai_static_confidence == 0.65
     assert cfg.ai_stationary_suppress_seconds == 30.0
+    assert cfg.ai_min_person_height_ratio == 0.14
+    assert cfg.ai_min_person_area_ratio == 0.004
     assert cfg.max_storage_gb == 25.0
     assert cfg.tzinfo.key == "Asia/Kolkata"
     assert cfg.session_path == tmp_path / "data" / "session" / "ezykam_session.json"

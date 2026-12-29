@@ -220,3 +220,115 @@ async def test_ezykam_source_vision_followup_logs_errors_without_crashing(
     caplog.clear()
     await source._send_vision_followup(alert)
     assert "Failed to send vision follow-up" in caplog.text
+
+
+async def test_ezykam_source_refreshes_stale_mqtt_on_signaling_timeouts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from ai_cam.ai.motion import MotionDetector
+    from ai_cam.ai.pipeline import SurveillancePipeline
+    from ai_cam.config import AppConfig
+    from ai_cam.ezykam.errors import EzykamTransportError
+    from ai_cam.ezykam.models import Camera
+    from ai_cam.recorder.video_recorder import VideoRecorder
+    from ai_cam.sources.ezykam_source import EzykamCloudSource, _ManagedCamera
+
+    cfg = AppConfig(data_dir=tmp_path, telegram_bot_token="123:tok", telegram_chat_id="111")
+    notifier = AsyncMock()
+    source = EzykamCloudSource(config=cfg, notifier=notifier)
+    source._client = EzykamClient(auth=AuthSession(sid="valid_sid", mqtt_url_cpplus="m1.example.com"))
+
+    msid_calls = 0
+
+    async def fake_get_msid():
+        nonlocal msid_calls
+        msid_calls += 1
+        return {"msid": f"msid_{msid_calls}", "password": f"pw_{msid_calls}"}
+
+    monkeypatch.setattr(source._client, "get_msid", fake_get_msid)
+
+    created_mqtts = []
+
+    class _FakeMqtt:
+        def __init__(self, *, host: str, msid: str, password: str, on_message=None) -> None:
+            self.msid = msid
+            self.is_connected = True
+            self.stopped = False
+            created_mqtts.append(self)
+
+        def subscribe(self, topic: str, qos: int = 1) -> None:
+            pass
+
+        async def start(self) -> None:
+            pass
+
+        async def wait_connected(self, timeout: float = 25.0) -> None:
+            pass
+
+        async def stop(self) -> None:
+            self.is_connected = False
+            self.stopped = True
+
+    monkeypatch.setattr("ai_cam.sources.ezykam_source.EzykamMqttClient", _FakeMqtt)
+
+    starts = 0
+
+    class _FakeWebRtcSession:
+        def __init__(self, *, client, mqtt, router, camera, profile, on_video_frame, ice_transport_policy=None):
+            self.mqtt = mqtt
+            self.end_reason = ""
+            self._ended_event = asyncio.Event()
+
+        async def start(self, connect_timeout: float = 35.0) -> None:
+            nonlocal starts
+            starts += 1
+            if starts <= 2:
+                raise EzykamTransportError("No SDP answer from cam1 within 20.0s")
+            # Third attempt on refreshed MQTT connects, then stops the loop
+            source._stop.set()
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr("ai_cam.sources.ezykam_source.WebRtcSession", _FakeWebRtcSession)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr("ai_cam.sources.ezykam_source.asyncio.sleep", lambda _s: real_sleep(0))
+
+    class _Det:
+        name = "yolo"
+
+        def detect(self, _frame):
+            return []
+
+    cam = Camera(device_id="cam1", name="Terrace Camera", online=True)
+    managed = _ManagedCamera(
+        camera=cam,
+        recorder=VideoRecorder(
+            camera_id="cam1",
+            camera_name="Terrace Camera",
+            recordings_dir=cfg.recordings_dir,
+            alerts_dir=cfg.alerts_dir,
+            timezone=cfg.tzinfo,
+        ),
+        pipeline=SurveillancePipeline(
+            camera_id="cam1",
+            camera_name="Terrace Camera",
+            detector=_Det(),
+            motion_detector=MotionDetector(),
+            timezone=cfg.tzinfo,
+        ),
+    )
+
+    try:
+        await asyncio.wait_for(source._camera_stream_loop(managed), timeout=2.0)
+        assert starts == 3
+        assert msid_calls == 2
+        assert len(created_mqtts) == 2
+        assert created_mqtts[0].stopped is True
+        assert created_mqtts[1].msid == "msid_2"
+        assert source._consecutive_signaling_timeouts == 0
+    finally:
+        await source.stop()

@@ -79,6 +79,8 @@ class AppConfig:
     ai_confidence: float = 0.45
     ai_static_confidence: float = 0.54
     ai_stationary_suppress_seconds: float = 25.0
+    ai_min_person_height_ratio: float = 0.12
+    ai_min_person_area_ratio: float = 0.0032
     ai_target_classes: tuple[str, ...] = ("person",)
     ai_motion_sensitivity: float = 25.0
     ai_motion_min_area_ratio: float = 0.008
@@ -200,6 +202,12 @@ class AppConfig:
             ),
             ai_stationary_suppress_seconds=_parse_float(
                 os.getenv("AI_STATIONARY_SUPPRESS_SECONDS"), 25.0, minimum=0.0
+            ),
+            ai_min_person_height_ratio=_parse_float(
+                os.getenv("AI_MIN_PERSON_HEIGHT_RATIO"), 0.12, minimum=0.0
+            ),
+            ai_min_person_area_ratio=_parse_float(
+                os.getenv("AI_MIN_PERSON_AREA_RATIO"), 0.0032, minimum=0.0
             ),
             ai_target_classes=_parse_csv(os.getenv("AI_TARGET_CLASSES"), ("person",)),
             ai_motion_sensitivity=_parse_float(

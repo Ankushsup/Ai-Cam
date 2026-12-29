@@ -543,3 +543,55 @@ async def test_pipeline_alerts_when_human_visible_even_if_not_suspicious(
     assert len(alerts) == 1
     assert alert.vision_verdict is not None
     assert "courtyard" in alert.vision_verdict.summary
+
+
+async def test_pipeline_filters_tiny_distant_false_clothes_but_keeps_humans(
+    blank_frame: np.ndarray, person_frame: np.ndarray
+) -> None:
+    alerts: list[SuspectAlert] = []
+
+    async def on_alert(alert: SuspectAlert) -> None:
+        alerts.append(alert)
+
+    class _DynamicDet:
+        name = "yolo"
+
+        def __init__(self) -> None:
+            # Tiny distant rooftop cloth box observed in 640x360 alerts (~15x37px)
+            self.dets = [Detection("person", 0.70, (454, 106, 470, 143))]
+
+        def detect(self, _frame: np.ndarray) -> list[Detection]:
+            return list(self.dets)
+
+    det = _DynamicDet()
+    pipeline = SurveillancePipeline(
+        camera_id="cam1",
+        camera_name="Terrace Camera",
+        detector=det,
+        motion_detector=MotionDetector(),
+        timezone=ZoneInfo("UTC"),
+        check_interval_seconds=0.1,
+        heartbeat_seconds=0.5,
+        confirm_frames=1,
+        min_person_height_ratio=0.12,
+        min_person_area_ratio=0.0032,
+        on_alert=on_alert,
+    )
+
+    assert await pipeline.process_frame(blank_frame, now_monotonic=1.0) is None
+    assert alerts == []
+
+    # Real far-yard standing person (~22x48px -> 13.3% height) still alerts cleanly
+    det.dets = [Detection("person", 0.70, (120, 200, 142, 248))]
+    assert await pipeline.process_frame(blank_frame, now_monotonic=2.0) is not None
+    assert len(alerts) == 1
+
+    # Crouching person (~38px short but 40px wide -> area 0.66% >= 0.32%) also still alerts
+    det.dets = [Detection("person", 0.70, (200, 210, 240, 248))]
+    assert await pipeline.process_frame(blank_frame, now_monotonic=65.0) is not None
+    assert len(alerts) == 2
+
+    # High-confidence moving distant person overrides size filter
+    det.dets = [Detection("person", 0.88, (250, 80, 265, 115))]
+    assert await pipeline.process_frame(person_frame, now_monotonic=130.0) is not None
+    assert len(alerts) == 3

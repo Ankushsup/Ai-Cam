@@ -26,6 +26,7 @@ from ..ezykam import (
     EzykamClient,
     EzykamError,
     EzykamMqttClient,
+    EzykamTransportError,
     QrChallenge,
     QrLoginFlow,
     SessionExpiredError,
@@ -88,6 +89,9 @@ class EzykamCloudSource:
         self._wake_supervisor = asyncio.Event()
         self._login_lock = asyncio.Lock()
         self._expiry_lock = asyncio.Lock()
+        self._mqtt_lock = asyncio.Lock()
+        self._consecutive_signaling_timeouts: int = 0
+        self._last_forced_refresh_at: float = 0.0
         self._active_login_flow: QrLoginFlow | None = None
         self._expiry_warned_sid: str = ""
         self._expired_notified_sid: str = ""
@@ -316,6 +320,7 @@ class EzykamCloudSource:
             if self._mqtt is not None:
                 await self._mqtt.stop()
                 self._mqtt = None
+            self._consecutive_signaling_timeouts = 0
 
             await self.notifier.send_message(
                 "🔴 <b>EzyKam+ web session expired (3-day cloud limit).</b>\n"
@@ -339,31 +344,55 @@ class EzykamCloudSource:
         online = [c for c in cameras if c.online]
         return online[:1] if online else cameras[:1]
 
-    async def _ensure_mqtt(self) -> None:
+    async def _ensure_mqtt(self, *, force_refresh: bool = False) -> EzykamMqttClient:
         assert self._client is not None
-        if self._mqtt is not None and self._mqtt.is_connected:
-            return
+        async with self._mqtt_lock:
+            now = time.monotonic()
+            if (
+                not force_refresh
+                and self._mqtt is not None
+                and self._mqtt.is_connected
+            ):
+                return self._mqtt
+            if (
+                force_refresh
+                and self._mqtt is not None
+                and self._mqtt.is_connected
+                and self._last_forced_refresh_at > 0
+                and (now - self._last_forced_refresh_at) < 30.0
+            ):
+                return self._mqtt
 
-        creds = await self._client.get_msid()
-        if not isinstance(creds, dict) or not creds.get("msid"):
-            raise RuntimeError("getMsid returned invalid credentials")
-        msid = str(creds["msid"])
-        password = str(creds.get("password") or "")
-        host = extract_broker_host(self._client.auth.mqtt_url_cpplus)
+            old_mqtt = self._mqtt
+            self._mqtt = None
+            if old_mqtt is not None:
+                await old_mqtt.stop()
 
-        if self._mqtt is not None:
-            await self._mqtt.stop()
+            creds = await self._client.get_msid()
+            if not isinstance(creds, dict) or not creds.get("msid"):
+                raise RuntimeError("getMsid returned invalid credentials")
+            msid = str(creds["msid"])
+            password = str(creds.get("password") or "")
+            host = extract_broker_host(self._client.auth.mqtt_url_cpplus)
 
-        mqtt = EzykamMqttClient(
-            host=host,
-            msid=msid,
-            password=password,
-            on_message=self._router.dispatch,
-        )
-        mqtt.subscribe(user_topic(msid), qos=1)
-        await mqtt.start()
-        await mqtt.wait_connected(timeout=25.0)
-        self._mqtt = mqtt
+            mqtt = EzykamMqttClient(
+                host=host,
+                msid=msid,
+                password=password,
+                on_message=self._router.dispatch,
+            )
+            mqtt.subscribe(user_topic(msid), qos=1)
+            await mqtt.start()
+            try:
+                await mqtt.wait_connected(timeout=25.0)
+            except Exception:
+                await mqtt.stop()
+                raise
+            self._mqtt = mqtt
+            if force_refresh:
+                self._last_forced_refresh_at = time.monotonic()
+            self._consecutive_signaling_timeouts = 0
+            return mqtt
 
     async def _reconcile_cameras(self, cameras: list[Camera]) -> None:
         desired_ids = {c.device_id for c in cameras}
@@ -413,6 +442,8 @@ class EzykamCloudSource:
             cooldown_seconds=self.config.alert_cooldown_seconds,
             static_confidence=self.config.ai_static_confidence,
             stationary_suppress_seconds=self.config.ai_stationary_suppress_seconds,
+            min_person_height_ratio=self.config.ai_min_person_height_ratio,
+            min_person_area_ratio=self.config.ai_min_person_area_ratio,
             vision_verifier=self._vision,
             vision_gate_alerts=self.config.gemini_gate_alerts,
             on_alert=self._on_suspect_alert,
@@ -486,12 +517,15 @@ class EzykamCloudSource:
                 await asyncio.sleep(20)
                 continue
 
-            if self._client is None or self._mqtt is None or not self._mqtt.is_connected:
+            if self._client is None:
                 await asyncio.sleep(3)
                 continue
 
             session: WebRtcSession | None = None
+            mqtt_used: EzykamMqttClient | None = None
             try:
+                mqtt_used = await self._ensure_mqtt()
+
                 async def _on_frame(av_frame: Any) -> None:
                     bgr = await asyncio.to_thread(av_frame.to_ndarray, format="bgr24")
                     managed.recorder.push_frame(bgr)
@@ -499,7 +533,7 @@ class EzykamCloudSource:
 
                 session = WebRtcSession(
                     client=self._client,
-                    mqtt=self._mqtt,
+                    mqtt=mqtt_used,
                     router=self._router,
                     camera=managed.camera,
                     profile=self.config.ezykam_stream_profile,
@@ -510,6 +544,7 @@ class EzykamCloudSource:
                 await session.start(connect_timeout=35.0)
                 managed.last_error = ""
                 backoff = 2.0
+                self._consecutive_signaling_timeouts = 0
                 _LOGGER.info("Live stream connected for %s", managed.camera.name)
 
                 # Monitor for stream drop OR stale video frames (>45s without frame)
@@ -531,6 +566,40 @@ class EzykamCloudSource:
                 raise
             except Exception as exc:  # noqa: BLE001
                 managed.last_error = str(exc)
+                signaling_stalled = isinstance(exc, EzykamTransportError) and (
+                    "No SDP answer" in str(exc) or "MQTT is not connected" in str(exc)
+                )
+                if signaling_stalled:
+                    if mqtt_used is not None and self._mqtt is not mqtt_used:
+                        _LOGGER.info(
+                            "Stream %s timed out on stale MQTT session; retrying on refreshed session",
+                            managed.camera.name,
+                        )
+                        backoff = 2.0
+                        await asyncio.sleep(backoff)
+                        continue
+                    self._consecutive_signaling_timeouts += 1
+                    if self._consecutive_signaling_timeouts >= 2:
+                        _LOGGER.warning(
+                            "Refreshing EzyKam+ MQTT signaling session after %d consecutive timeouts (%s)",
+                            self._consecutive_signaling_timeouts,
+                            managed.camera.name,
+                        )
+                        try:
+                            await self._ensure_mqtt(force_refresh=True)
+                        except SessionExpiredError:
+                            managed.last_error = "Session expired"
+                            self._spawn_task(
+                                self._handle_session_expired(),
+                                name="ezykam-session-expired",
+                            )
+                            return
+                        except Exception as refresh_exc:  # noqa: BLE001
+                            _LOGGER.warning("MQTT refresh failed: %s", refresh_exc)
+                        else:
+                            backoff = 2.0
+                            await asyncio.sleep(backoff)
+                            continue
                 _LOGGER.warning(
                     "Stream loop error for %s (%s); reconnecting in %.0fs",
                     managed.camera.name,

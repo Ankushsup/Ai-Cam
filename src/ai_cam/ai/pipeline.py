@@ -98,6 +98,8 @@ class SurveillancePipeline:
         cooldown_seconds: float = 60.0,
         static_confidence: float = 0.0,
         stationary_suppress_seconds: float = 25.0,
+        min_person_height_ratio: float = 0.12,
+        min_person_area_ratio: float = 0.0032,
         gemini_reject_suppress_seconds: float = 120.0,
         get_view_key: Callable[[], str] | None = None,
         vision_verifier: GeminiVisionVerifier | None = None,
@@ -118,6 +120,8 @@ class SurveillancePipeline:
         self.cooldown_seconds = cooldown_seconds
         self.static_confidence = max(0.0, static_confidence)
         self.stationary_suppress_seconds = max(0.0, stationary_suppress_seconds)
+        self.min_person_height_ratio = max(0.0, min_person_height_ratio)
+        self.min_person_area_ratio = max(0.0, min_person_area_ratio)
         self.gemini_reject_suppress_seconds = max(0.0, gemini_reject_suppress_seconds)
         self.get_view_key = get_view_key
         self.vision_verifier = vision_verifier
@@ -183,12 +187,45 @@ class SurveillancePipeline:
         self._static_anchors.clear()
         return count
 
+    def _is_tiny_distant_person(
+        self,
+        det: Detection,
+        frame_shape: tuple[int, ...],
+        has_overlap: bool,
+    ) -> bool:
+        if det.label != "person":
+            return False
+        if getattr(self.detector, "name", "") == "motion":
+            return False
+        if self.min_person_height_ratio <= 0 and self.min_person_area_ratio <= 0:
+            return False
+        if len(frame_shape) < 2 or frame_shape[0] <= 0 or frame_shape[1] <= 0:
+            return False
+        if has_overlap and det.confidence >= 0.85:
+            return False
+
+        frame_h, frame_w = frame_shape[:2]
+        x1, y1, x2, y2 = det.bbox
+        box_w = max(0, x2 - x1)
+        box_h = max(0, y2 - y1)
+        height_ratio = box_h / float(frame_h)
+        area_ratio = (box_w * box_h) / float(frame_w * frame_h)
+
+        too_short = (
+            self.min_person_height_ratio > 0 and height_ratio < self.min_person_height_ratio
+        )
+        too_tiny = self.min_person_area_ratio > 0 and area_ratio < self.min_person_area_ratio
+        if self.min_person_height_ratio > 0 and self.min_person_area_ratio > 0:
+            return too_short and too_tiny
+        return too_short or too_tiny
+
     def _filter_detections(
         self,
         detections: list[Detection],
         motion_boxes: list[tuple[int, int, int, int]],
         now: float,
         view_key: str,
+        frame_shape: tuple[int, ...],
     ) -> list[Detection]:
         self._ignored_zones = [z for z in self._ignored_zones if z.expires_at > now]
         if self.stationary_suppress_seconds > 0:
@@ -213,6 +250,8 @@ class SurveillancePipeline:
                 continue
 
             has_overlap = any(_boxes_overlap(det.bbox, mbox) for mbox in motion_boxes)
+            if self._is_tiny_distant_person(det, frame_shape, has_overlap):
+                continue
             if (
                 not is_motion_backend
                 and self.static_confidence > 0
@@ -293,7 +332,9 @@ class SurveillancePipeline:
                 return None
 
             view_key = self._current_view_key()
-            fresh_detections = self._filter_detections(detections, motion.boxes, now, view_key)
+            fresh_detections = self._filter_detections(
+                detections, motion.boxes, now, view_key, frame_bgr.shape
+            )
             if not fresh_detections:
                 return None
 
