@@ -52,6 +52,7 @@ class _StaticAnchor:
     bbox: tuple[int, int, int, int]
     confidence: float
     last_seen_at: float
+    off_view_since: float = 0.0
 
 
 @dataclass(slots=True)
@@ -219,6 +220,25 @@ class SurveillancePipeline:
             return too_short and too_tiny
         return too_short or too_tiny
 
+    def _prune_static_anchors(self, now: float, view_key: str) -> None:
+        if self.stationary_suppress_seconds <= 0:
+            self._static_anchors.clear()
+            return
+        kept: list[_StaticAnchor] = []
+        for a in self._static_anchors:
+            if a.view_key != view_key:
+                # Freeze active-view expiry while PTZ patrol points elsewhere (up to 1h off-view).
+                if a.off_view_since <= 0:
+                    a.off_view_since = now
+                if now - a.off_view_since <= 3600.0:
+                    a.last_seen_at = now
+                    kept.append(a)
+            else:
+                a.off_view_since = 0.0
+                if now - a.last_seen_at <= self.stationary_suppress_seconds:
+                    kept.append(a)
+        self._static_anchors = kept
+
     def _filter_detections(
         self,
         detections: list[Detection],
@@ -228,14 +248,7 @@ class SurveillancePipeline:
         frame_shape: tuple[int, ...],
     ) -> list[Detection]:
         self._ignored_zones = [z for z in self._ignored_zones if z.expires_at > now]
-        if self.stationary_suppress_seconds > 0:
-            self._static_anchors = [
-                a
-                for a in self._static_anchors
-                if now - a.last_seen_at <= self.stationary_suppress_seconds
-            ]
-        else:
-            self._static_anchors.clear()
+        self._prune_static_anchors(now, view_key)
 
         is_motion_backend = getattr(self.detector, "name", "") == "motion"
         confirming_in_progress = bool(self._hits)
@@ -267,7 +280,7 @@ class SurveillancePipeline:
                     for a in self._static_anchors
                     if a.view_key == view_key
                     and a.label == det.label
-                    and _bbox_iou(a.bbox, det.bbox) >= 0.55
+                    and _bbox_iou(a.bbox, det.bbox) >= 0.50
                 ),
                 None,
             )

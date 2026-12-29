@@ -77,7 +77,7 @@ class AppConfig:
     ai_backend: str = "auto"  # auto | yolo | onnx | motion
     ai_model: str = "yolo11n.pt"
     ai_confidence: float = 0.45
-    ai_static_confidence: float = 0.54
+    ai_static_confidence: float = 0.78
     ai_stationary_suppress_seconds: float = 25.0
     ai_min_person_height_ratio: float = 0.12
     ai_min_person_area_ratio: float = 0.0032
@@ -198,7 +198,7 @@ class AppConfig:
             ai_model=(os.getenv("AI_MODEL") or "yolo11n.pt").strip(),
             ai_confidence=_parse_float(os.getenv("AI_CONFIDENCE"), 0.45, minimum=0.05),
             ai_static_confidence=_parse_float(
-                os.getenv("AI_STATIC_CONFIDENCE"), 0.54, minimum=0.05
+                os.getenv("AI_STATIC_CONFIDENCE"), 0.78, minimum=0.05
             ),
             ai_stationary_suppress_seconds=_parse_float(
                 os.getenv("AI_STATIONARY_SUPPRESS_SECONDS"), 25.0, minimum=0.0

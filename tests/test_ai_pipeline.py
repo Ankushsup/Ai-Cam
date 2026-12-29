@@ -595,3 +595,75 @@ async def test_pipeline_filters_tiny_distant_false_clothes_but_keeps_humans(
     det.dets = [Detection("person", 0.88, (250, 80, 265, 115))]
     assert await pipeline.process_frame(person_frame, now_monotonic=130.0) is not None
     assert len(alerts) == 3
+
+
+async def test_pipeline_suppresses_still_pillar_and_preserves_anchor_across_patrol(
+    blank_frame: np.ndarray, person_frame: np.ndarray
+) -> None:
+    alerts: list[SuspectAlert] = []
+
+    async def on_alert(alert: SuspectAlert) -> None:
+        alerts.append(alert)
+
+    class _DynamicDet:
+        name = "yolo"
+
+        def __init__(self) -> None:
+            # Stationary concrete terrace pillar (~30x74px) at 0.68 conf with zero motion
+            self.dets = [Detection("person", 0.68, (0, 23, 30, 97))]
+
+        def detect(self, _frame: np.ndarray) -> list[Detection]:
+            return list(self.dets)
+
+    det = _DynamicDet()
+    md = MotionDetector(sensitivity=20.0, min_area_ratio=0.01)
+    md.update(blank_frame)
+    current_view = "Terrace left"
+
+    pipeline = SurveillancePipeline(
+        camera_id="cam1",
+        camera_name="Terrace Camera",
+        detector=det,
+        motion_detector=md,
+        timezone=ZoneInfo("UTC"),
+        check_interval_seconds=0.1,
+        heartbeat_seconds=1.0,
+        confirm_frames=2,
+        confirm_window_seconds=5.0,
+        cooldown_seconds=10.0,
+        static_confidence=0.78,
+        stationary_suppress_seconds=25.0,
+        get_view_key=lambda: current_view,
+        on_alert=on_alert,
+    )
+
+    # Completely motionless 0.68 pillar never confirms when static_confidence=0.78
+    assert await pipeline.process_frame(blank_frame, now_monotonic=1.0) is None
+    assert await pipeline.process_frame(blank_frame, now_monotonic=2.5) is None
+    assert alerts == []
+
+    # Real moving human at 0.50 conf with overlapping motion still alerts cleanly
+    det.dets = [Detection("person", 0.50, (240, 80, 360, 280))]
+    assert await pipeline.process_frame(person_frame, now_monotonic=5.0) is None
+    assert await pipeline.process_frame(blank_frame, now_monotonic=6.5) is not None
+    assert len(alerts) == 1
+
+    # Patrol sweeps away to other checkpoints for 120s (> 25s), then returns to Terrace left
+    det.dets = []
+    current_view = "Rear door"
+    assert await pipeline.process_frame(blank_frame, now_monotonic=70.0) is None
+    current_view = "Terrace right"
+    assert await pipeline.process_frame(blank_frame, now_monotonic=130.0) is None
+
+    # Returning to Terrace left with the still object still present keeps anchor suppressed
+    current_view = "Terrace left"
+    md.update(blank_frame)
+    det.dets = [Detection("person", 0.80, (244, 80, 364, 280))]
+    assert await pipeline.process_frame(blank_frame, now_monotonic=140.0) is None
+    assert await pipeline.process_frame(blank_frame, now_monotonic=142.0) is None
+    assert len(alerts) == 1
+
+    # Once spot clears for >25s while actively watching Terrace left, anchor expires cleanly
+    det.dets = []
+    assert await pipeline.process_frame(blank_frame, now_monotonic=170.0) is None
+    assert pipeline._static_anchors == []
